@@ -1152,3 +1152,108 @@ TEST_CASE("A pipeline build job is dropped while queued and run by a waiting dra
     REQUIRE(owned.IsBuilt());
     REQUIRE(builds == 3);
 }
+
+TEST_CASE("SetActiveWorkerLimits bounds concurrency and wakes parked workers when raised",
+          "[video_core][shader_jobs]") {
+    ShaderJobScheduler scheduler{Config(4, 2)};
+    REQUIRE(scheduler.ActiveCpuLimit() == 4);
+    REQUIRE(scheduler.ActiveDriverLimit() == 2);
+
+    scheduler.SetActiveWorkerLimits(2, 1);
+    REQUIRE(scheduler.ActiveCpuLimit() == 2);
+    REQUIRE(scheduler.ActiveDriverLimit() == 1);
+
+    Gate release;
+    std::atomic<int> active{};
+    std::atomic<int> peak{};
+    std::atomic<int> completed{};
+    std::mutex reached_mutex;
+    std::condition_variable reached_cv;
+    int entered{};
+
+    std::vector<ShaderJobHandle> handles;
+    for (int i = 0; i < 4; ++i) {
+        handles.push_back(scheduler.Submit(CpuJob(Soon, [&] {
+            const int now = ++active;
+            int prev = peak.load();
+            while (now > prev && !peak.compare_exchange_weak(prev, now)) {
+            }
+            {
+                std::scoped_lock lock{reached_mutex};
+                ++entered;
+            }
+            reached_cv.notify_all();
+            release.Wait();
+            --active;
+            ++completed;
+        })));
+    }
+
+    {
+        std::unique_lock lock{reached_mutex};
+        REQUIRE(reached_cv.wait_for(lock, 2s, [&] { return entered == 2; }));
+    }
+    std::this_thread::sleep_for(30ms);
+    REQUIRE(active.load() == 2);
+    REQUIRE(peak.load() == 2);
+
+    // Raising the limit wakes parked workers without recreating threads.
+    scheduler.SetActiveWorkerLimits(4, 2);
+    REQUIRE(scheduler.ActiveCpuLimit() == 4);
+    REQUIRE(scheduler.ActiveDriverLimit() == 2);
+    {
+        std::unique_lock lock{reached_mutex};
+        REQUIRE(reached_cv.wait_for(lock, 2s, [&] { return entered == 4; }));
+    }
+    REQUIRE(peak.load() == 4);
+
+    release.Open();
+    for (const auto& handle : handles) {
+        handle.Wait();
+        REQUIRE(handle.Status() == ShaderJobStatus::Done);
+    }
+    REQUIRE(completed.load() == 4);
+}
+
+TEST_CASE("Lowering SetActiveWorkerLimits mid-flight drains queued work and shuts down cleanly",
+          "[video_core][shader_jobs]") {
+    ShaderJobScheduler scheduler{Config(4, 2)};
+    Gate release;
+    std::mutex reached_mutex;
+    std::condition_variable reached_cv;
+    int entered{};
+    std::atomic<int> done{};
+
+    std::vector<ShaderJobHandle> handles;
+    for (int i = 0; i < 8; ++i) {
+        handles.push_back(scheduler.Submit(CpuJob(Background, [&] {
+            {
+                std::scoped_lock lock{reached_mutex};
+                ++entered;
+            }
+            reached_cv.notify_all();
+            release.Wait();
+            ++done;
+        })));
+    }
+
+    {
+        std::unique_lock lock{reached_mutex};
+        REQUIRE(reached_cv.wait_for(lock, 2s, [&] { return entered == 4; }));
+    }
+
+    // Transition boot -> gameplay limits while all 4 workers are busy.
+    scheduler.SetActiveWorkerLimits(1, 1);
+    REQUIRE(scheduler.ActiveCpuLimit() == 1);
+    REQUIRE(scheduler.ActiveDriverLimit() == 1);
+
+    release.Open();
+    for (const auto& handle : handles) {
+        handle.Wait();
+        REQUIRE(handle.Status() == ShaderJobStatus::Done);
+    }
+    REQUIRE(done.load() == 8);
+
+    // Parked excess workers must exit cleanly on Shutdown.
+    scheduler.Shutdown();
+}

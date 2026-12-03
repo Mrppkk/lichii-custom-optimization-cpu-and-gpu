@@ -527,7 +527,17 @@ struct DeferredStages {
     std::array<std::vector<u32>, Maxwell::MaxShaderStage> reference_spirv;
 };
 
-size_t GetTotalPipelineWorkers() {
+struct PipelineWorkerCounts {
+    size_t cpu_workers;
+    size_t driver_workers;
+};
+
+bool UseSmartShaderWorkerLimits() {
+    const char* const value = std::getenv("EDEN_NX2_SHADER_WORKER_LIMITS");
+    return value == nullptr || value[0] != '0';
+}
+
+size_t GetLegacyPipelineWorkers() {
     const size_t max_core_threads =
         std::max<size_t>(static_cast<size_t>(std::thread::hardware_concurrency()), 2ULL) - 1ULL;
 #ifdef __ANDROID__
@@ -540,6 +550,68 @@ size_t GetTotalPipelineWorkers() {
     return std::min(max_core_threads, desired);
 #else
     return max_core_threads;
+#endif
+}
+
+PipelineWorkerCounts GetSmartPipelineWorkers(const Device* device = nullptr,
+                                             bool boot_turbo = false) {
+    const size_t total_threads =
+        std::max<size_t>(static_cast<size_t>(std::thread::hardware_concurrency()), 2ULL);
+
+#ifdef __ANDROID__
+    static_cast<void>(device);
+    static_cast<void>(boot_turbo);
+    const size_t cpu_w = GetLegacyPipelineWorkers();
+    const size_t driver_w = std::min<size_t>(cpu_w, 2ULL);
+    return {cpu_w, driver_w};
+#else
+    size_t cpu_w = 2;
+    size_t driver_w = 1;
+
+    if (boot_turbo) {
+        if (total_threads <= 4) {
+            cpu_w = 3;
+            driver_w = 1;
+        } else if (total_threads <= 6) {
+            // 6c/6t during initial boot load: guest CPU and audio are idle.
+            cpu_w = 5;
+            driver_w = 1;
+        } else if (total_threads <= 8) {
+            cpu_w = 6;
+            driver_w = 2;
+        } else if (total_threads <= 12) {
+            cpu_w = 10;
+            driver_w = 2;
+        } else {
+            cpu_w = std::min<size_t>(total_threads - 2ULL, 14ULL);
+            driver_w = total_threads >= 16 ? 3ULL : 2ULL;
+        }
+    } else if (total_threads <= 6) {
+        // Reserve physical cores for guest CPU, GPU thread, and audio during gameplay.
+        cpu_w = 2;
+        driver_w = 1;
+    } else if (total_threads <= 8) {
+        cpu_w = 3;
+        driver_w = 1;
+    } else if (total_threads <= 12) {
+        cpu_w = 3;
+        driver_w = 2;
+    } else {
+        cpu_w = std::min<size_t>(total_threads / 2, 6ULL);
+        driver_w = std::min<size_t>(total_threads / 4, 3ULL);
+    }
+
+    if (device) {
+        if (device->GetDriverID() == VK_DRIVER_ID_NVIDIA_PROPRIETARY && total_threads <= 8) {
+            driver_w = 1;
+        }
+        if (device->HasBrokenParallelShaderCompiling()) {
+            driver_w = 1;
+        } else if (device->IsAmdLegacyGcn()) {
+            driver_w = std::min<size_t>(driver_w, 2ULL);
+        }
+    }
+    return {cpu_w, driver_w};
 #endif
 }
 
@@ -907,24 +979,55 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     dynamic_features.has_provoking_vertex_tf_preserve =
         device.SupportsTransformFeedbackProvokingVertexPreservation();
 
-    const size_t cpu_threads = GetTotalPipelineWorkers();
-    const size_t driver_threads =
-        device.HasBrokenParallelShaderCompiling()
-            ? 1
-            : std::min(cpu_threads, std::max<size_t>(std::thread::hardware_concurrency() / 2, 2));
+    const bool use_smart_limits = UseSmartShaderWorkerLimits();
+    size_t max_cpu_threads = 1;
+    size_t max_driver_threads = 1;
+    size_t fragment_threads = 1;
+    PipelineWorkerCounts boot_workers{};
+    PipelineWorkerCounts gameplay_workers{};
+    if (use_smart_limits) {
+        boot_workers = GetSmartPipelineWorkers(&device, true);
+        gameplay_workers = GetSmartPipelineWorkers(&device, false);
+        max_cpu_threads = std::max(boot_workers.cpu_workers, gameplay_workers.cpu_workers);
+        max_driver_threads = std::max(boot_workers.driver_workers, gameplay_workers.driver_workers);
+        fragment_threads = max_driver_threads;
+    } else {
+        const size_t cpu_threads = GetLegacyPipelineWorkers();
+        const size_t driver_threads =
+            device.HasBrokenParallelShaderCompiling()
+                ? 1
+                : std::min(cpu_threads,
+                           std::max<size_t>(std::thread::hardware_concurrency() / 2, 2));
+        max_cpu_threads = cpu_threads;
+        max_driver_threads =
+            device.IsAmdLegacyGcn() ? std::min<size_t>(driver_threads, 2) : driver_threads;
+        fragment_threads = driver_threads;
+        boot_workers = {max_cpu_threads, max_driver_threads};
+        gameplay_workers = boot_workers;
+    }
     if (device.IsExtGraphicsPipelineLibraryEnabled() &&
         !device.HasBrokenParallelShaderCompiling() &&
         !device.IsKhrPipelineExecutablePropertiesEnabled()) {
         fragment_library_workers.reset(new Common::ThreadWorker{
-            driver_threads, "VkFragmentBuilder", {}, Common::ThreadPlacement::Background});
+            fragment_threads, "VkFragmentBuilder", {}, Common::ThreadPlacement::Background});
         LOG_INFO(Render_Vulkan, "Fast-linked graphics pipeline libraries enabled");
     }
     shader_jobs.emplace(VideoCommon::ShaderJobConfig{
-        .cpu_threads = cpu_threads,
-        .driver_threads = device.IsAmdLegacyGcn() ? std::min<size_t>(driver_threads, 2)
-                                                  : driver_threads,
+        .cpu_threads = max_cpu_threads,
+        .driver_threads = max_driver_threads,
         .name = "VkShader",
     });
+    if (use_smart_limits) {
+        shader_jobs->SetActiveWorkerLimits(gameplay_workers.cpu_workers,
+                                           gameplay_workers.driver_workers);
+    }
+    LOG_INFO(Render_Vulkan,
+             "Shader workers configured (mode={}, host_threads={}, boot={} cpu/{} driver, "
+             "gameplay={} cpu/{} driver, fragment_workers={})",
+             use_smart_limits ? "adaptive" : "legacy", std::thread::hardware_concurrency(),
+             boot_workers.cpu_workers, boot_workers.driver_workers, gameplay_workers.cpu_workers,
+             gameplay_workers.driver_workers,
+             fragment_library_workers ? fragment_threads : size_t{0});
 }
 
 namespace {
@@ -1342,6 +1445,18 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         LOG_ERROR(Common_Filesystem, "Failed to create pipeline cache directories");
         return;
     }
+    const bool use_smart_limits = UseSmartShaderWorkerLimits();
+    const auto gameplay_workers = GetSmartPipelineWorkers(&device, false);
+    if (use_smart_limits) {
+        const auto boot_workers = GetSmartPipelineWorkers(&device, true);
+        shader_jobs->SetActiveWorkerLimits(boot_workers.cpu_workers, boot_workers.driver_workers);
+    }
+    SCOPE_EXIT {
+        if (use_smart_limits) {
+            shader_jobs->SetActiveWorkerLimits(gameplay_workers.cpu_workers,
+                                               gameplay_workers.driver_workers);
+        }
+    };
     namespace CacheV2 = VideoCommon::ShaderCacheV2;
     pipeline_cache_filename = base_dir / CacheV2::FileName;
     // Left by a boot load that never finished (a driver crash, abort or hang): this boot builds
@@ -2261,7 +2376,7 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     }
 
     const auto begin = std::chrono::steady_clock::now();
-    const size_t num_threads = GetTotalPipelineWorkers();
+    const size_t num_threads = shader_jobs->ActiveCpuLimit();
     std::vector<u8> built(jobs.size());
     std::atomic<size_t> done{};
     bool skipped = false;

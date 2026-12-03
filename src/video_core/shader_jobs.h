@@ -176,6 +176,12 @@ public:
     /// the worker running them.
     void RunOrWait(const ShaderJobHandle& handle);
 
+    /// Adjusts active worker concurrency limits dynamically without tearing down pool threads.
+    void SetActiveWorkerLimits(size_t cpu_threads, size_t driver_threads);
+
+    [[nodiscard]] size_t ActiveCpuLimit() const;
+    [[nodiscard]] size_t ActiveDriverLimit() const;
+
     /// Cancels the queued jobs and joins the workers once their running stages end. A CPU stage
     /// that ends during shutdown gets no driver stage.
     void Shutdown();
@@ -199,10 +205,16 @@ private:
 
     const u64 budget;
     const std::chrono::nanoseconds background_aging;
+    const size_t max_cpu_threads;
+    const size_t max_driver_threads;
 
     mutable std::mutex mutex;
     std::condition_variable cpu_condition;
     std::condition_variable driver_condition;
+    size_t active_cpu_limit{1};
+    size_t active_driver_limit{1};
+    size_t active_cpu_running{0};
+    size_t active_driver_running{0};
     /// Entries go stale on promotion, cancellation or a stage start and are skipped when reached.
     Queue cpu_queue;
     Queue driver_queue;

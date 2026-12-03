@@ -223,7 +223,11 @@ u64 DefaultShaderJobBudget() {
 
 ShaderJobScheduler::ShaderJobScheduler(const ShaderJobConfig& config)
     : budget{config.memory_budget != 0 ? config.memory_budget : DefaultShaderJobBudget()},
-      background_aging{config.background_aging} {
+      background_aging{config.background_aging},
+      max_cpu_threads{std::max<size_t>(config.cpu_threads, 1)},
+      max_driver_threads{std::max<size_t>(config.driver_threads, 1)},
+      active_cpu_limit{max_cpu_threads},
+      active_driver_limit{max_driver_threads} {
     stats.budget_bytes = budget;
     const auto start{[this](std::string name, bool driver) {
         threads.emplace_back([this, name = std::move(name), driver] {
@@ -235,12 +239,42 @@ ShaderJobScheduler::ShaderJobScheduler(const ShaderJobConfig& config)
             });
         });
     }};
-    for (size_t i = 0; i < std::max<size_t>(config.cpu_threads, 1); ++i) {
+    for (size_t i = 0; i < max_cpu_threads; ++i) {
         start(config.name + "Cpu", false);
     }
-    for (size_t i = 0; i < std::max<size_t>(config.driver_threads, 1); ++i) {
+    for (size_t i = 0; i < max_driver_threads; ++i) {
         start(config.name + "Driver", true);
     }
+}
+
+void ShaderJobScheduler::SetActiveWorkerLimits(size_t cpu_threads, size_t driver_threads) {
+    bool wake_cpu = false;
+    bool wake_driver = false;
+    {
+        std::scoped_lock lock{mutex};
+        const size_t new_cpu = std::clamp<size_t>(cpu_threads, 1, max_cpu_threads);
+        const size_t new_driver = std::clamp<size_t>(driver_threads, 1, max_driver_threads);
+        wake_cpu = new_cpu > active_cpu_limit;
+        wake_driver = new_driver > active_driver_limit;
+        active_cpu_limit = new_cpu;
+        active_driver_limit = new_driver;
+    }
+    if (wake_cpu) {
+        cpu_condition.notify_all();
+    }
+    if (wake_driver) {
+        driver_condition.notify_all();
+    }
+}
+
+size_t ShaderJobScheduler::ActiveCpuLimit() const {
+    std::scoped_lock lock{mutex};
+    return active_cpu_limit;
+}
+
+size_t ShaderJobScheduler::ActiveDriverLimit() const {
+    std::scoped_lock lock{mutex};
+    return active_driver_limit;
 }
 
 ShaderJobScheduler::~ShaderJobScheduler() {
@@ -407,14 +441,24 @@ ShaderJobStats ShaderJobScheduler::Stats() const {
 
 void ShaderJobScheduler::Worker(bool driver) {
     std::unique_lock lock{mutex};
+    size_t& running = driver ? active_driver_running : active_cpu_running;
+    const size_t& limit = driver ? active_driver_limit : active_cpu_limit;
     while (true) {
         JobPtr job;
         (driver ? driver_condition : cpu_condition).wait(lock, [&] {
-            return stopping || (job = Pick(driver, Clock::now()));
+            if (stopping) {
+                return true;
+            }
+            if (running >= limit) {
+                return false;
+            }
+            job = Pick(driver, Clock::now());
+            return static_cast<bool>(job);
         });
         if (!job) {
             return;
         }
+        ++running;
         StartStage(*job, driver, Clock::now());
         lock.unlock();
         if (driver) {
@@ -424,6 +468,7 @@ void ShaderJobScheduler::Worker(bool driver) {
         }
         job.reset();
         lock.lock();
+        --running;
     }
 }
 
