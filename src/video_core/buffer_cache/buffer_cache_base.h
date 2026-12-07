@@ -811,7 +811,7 @@ private:
 
     bool SynchronizeStorageOrUniformBuffer(
         u32 sync_slot, BufferId buffer_id, DAddr device_addr, u32 size,
-        Tegra::Nx2ListIndirect::OwedReader reader = Tegra::Nx2ListIndirect::OwedReader::Other);
+        Tegra::Nx2ListIndirect::OwedReader reader = Tegra::Nx2ListIndirect::OwedReader::Bind);
 
     void UploadMemory(Buffer& buffer, u64 total_size_bytes, u64 largest_copy,
                       std::span<BufferCopy> copies);
