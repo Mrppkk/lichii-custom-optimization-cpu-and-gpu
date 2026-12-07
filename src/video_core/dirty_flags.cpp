@@ -14,13 +14,14 @@ namespace {
 using Tegra::Engines::Maxwell3D;
 
 void SetupDirtyVertexBuffers(Maxwell3D::DirtyState::Tables& tables) {
-    static constexpr std::size_t num_array = 3;
     for (std::size_t i = 0; i < Maxwell3D::Regs::NumVertexArrays; ++i) {
         const std::size_t array_offset = OFF(vertex_streams) + i * NUM(vertex_streams[0]);
         const std::size_t limit_offset =
             OFF(vertex_stream_limits) + i * NUM(vertex_stream_limits[0]);
 
-        FillBlock(tables, array_offset, num_array, VertexBuffer0 + i, VertexBuffers);
+        tables[0][array_offset] = static_cast<u8>(VertexBuffer0 + i);
+        tables[1][array_offset] = VertexStreamStrides;
+        FillBlock(tables, array_offset + 1, 2, VertexBuffer0 + i, VertexBuffers);
         FillBlock(tables, 0x600 / sizeof(u32) + i * 2, 2, VertexBuffer0 + i, VertexBuffers);
         FillBlock(tables, limit_offset, NUM(vertex_stream_limits), VertexBuffer0 + i,
                   VertexBuffers);

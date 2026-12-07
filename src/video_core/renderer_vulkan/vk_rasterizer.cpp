@@ -2145,12 +2145,13 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         auto& view_flags = view.dirty.flags;
         const bool input_kept = draw.fast_delta && pipeline.HasDynamicVertexInput() &&
                                 !view_flags[Dirty::VertexInput] &&
-                                !view_flags[VideoCommon::Dirty::VertexBuffers];
+                                !view_flags[VideoCommon::Dirty::VertexStreamStrides];
         UpdateDynamicStates(&pipeline);
         if (draw.fast_delta) {
-            // On the view only the vertex input reads VertexBuffers (the back's buffer cache binds
-            // the vertex buffers): recorded, it is consumed.
+            // On the view only the vertex input reads VertexBuffers/VertexStreamStrides (the
+            // back's buffer cache binds the vertex buffers): recorded, they are consumed.
             view_flags[VideoCommon::Dirty::VertexBuffers] = false;
+            view_flags[VideoCommon::Dirty::VertexStreamStrides] = false;
         }
         if (input_kept) {
             auto& split = VideoCommon::GpuSplit::Get();
@@ -6268,7 +6269,11 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
             pipeline != nullptr ? pipeline : pipeline_cache.CurrentGraphicsPipeline();
         if (gp && gp->HasDynamicVertexInput()) {
             UpdateVertexInput(regs);
+        } else {
+            DrawEngine().dirty.flags[VideoCommon::Dirty::VertexStreamStrides] = false;
         }
+    } else {
+        DrawEngine().dirty.flags[VideoCommon::Dirty::VertexStreamStrides] = false;
     }
 }
 
@@ -7012,7 +7017,8 @@ void RasterizerVulkan::UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& 
 
 void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) {
     auto& dirty{DrawEngine().dirty.flags};
-    const bool record = dirty[Dirty::VertexInput] || dirty[VideoCommon::Dirty::VertexBuffers];
+    const bool record =
+        dirty[Dirty::VertexInput] || dirty[VideoCommon::Dirty::VertexStreamStrides];
     if (!record && !verify_vertex_input) {
         return;
     }
@@ -7046,6 +7052,7 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         return;
     }
     dirty[Dirty::VertexInput] = false;
+    dirty[VideoCommon::Dirty::VertexStreamStrides] = false;
     for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
         dirty[Dirty::VertexAttribute0 + index] = false;
     }

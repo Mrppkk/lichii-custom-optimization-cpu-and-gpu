@@ -454,6 +454,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
         bind_stage_info(4);
     }
     buffer_cache.UpdateGraphicsBuffers(is_indexed);
+    maxwell3d->dirty.flags[VideoCommon::Dirty::VertexStreamStrides] = false;
     buffer_cache.BindHostGeometryBuffers(is_indexed);
 
     if (!IsBuilt()) {

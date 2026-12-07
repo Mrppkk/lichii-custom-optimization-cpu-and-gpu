@@ -368,7 +368,7 @@ bool Maxwell3D::IsFastDrawParameter(u32 method) {
     default:
         return DrawManager::IsInstanceLoopMethod(method) || IsFastDrawDeltaMethod(method) ||
                IsFastDrawVertexBuffer(method) || IsFastDrawVertexFormat(method) ||
-               IsFastDrawQueryMethod(method);
+               IsFastDrawQueryMethod(method) || IsFastDrawDynamicState(method);
     }
 }
 
@@ -384,8 +384,70 @@ bool Maxwell3D::IsFastDrawVertexFormat(u32 method) {
     // With dynamic vertex input only each attribute's type class is in the pipeline key, which
     // the reusable draw compares (TakeReusableDraw); the rest is recorded for every draw.
     constexpr u32 formats = MAXWELL3D_REG_INDEX(vertex_attrib_format);
-    return VideoCommon::Nx2FastDraw::g_dynamic_vertex_input.load(std::memory_order_relaxed) &&
-           method >= formats && method < formats + Regs::NumVertexAttributes;
+    if (!VideoCommon::Nx2FastDraw::g_dynamic_vertex_input.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (method >= formats && method < formats + Regs::NumVertexAttributes) {
+        return true;
+    }
+    constexpr u32 instances = MAXWELL3D_REG_INDEX(vertex_stream_instances);
+    return method >= instances && method < instances + Regs::NumVertexArrays;
+}
+
+bool Maxwell3D::IsFastDrawDynamicState(u32 method) {
+    if (!Settings::values.fast_draw_dynamic_params.GetValue()) {
+        return false;
+    }
+    // Core Vulkan dynamic state (never enters FixedPipelineState).
+    constexpr u32 viewports = MAXWELL3D_REG_INDEX(viewports);
+    constexpr u32 viewports_words = sizeof(Regs::viewports) / sizeof(u32);
+    constexpr u32 scissors = MAXWELL3D_REG_INDEX(scissor_test);
+    constexpr u32 scissors_words = sizeof(Regs::scissor_test) / sizeof(u32);
+    constexpr u32 blend_color = MAXWELL3D_REG_INDEX(blend_color);
+    constexpr u32 blend_color_words = sizeof(Regs::blend_color) / sizeof(u32);
+    if ((method >= viewports && method < viewports + viewports_words) ||
+        (method >= scissors && method < scissors + scissors_words) ||
+        (method >= blend_color && method < blend_color + blend_color_words)) {
+        return true;
+    }
+    switch (method) {
+    case MAXWELL3D_REG_INDEX(depth_bias):
+    case MAXWELL3D_REG_INDEX(depth_bias_clamp):
+    case MAXWELL3D_REG_INDEX(slope_scale_depth_bias):
+    case MAXWELL3D_REG_INDEX(line_width_smooth):
+    case MAXWELL3D_REG_INDEX(line_width_aliased):
+    case MAXWELL3D_REG_INDEX(viewport_scale_offset_enabled):
+        return true;
+    default:
+        break;
+    }
+    if (VideoCommon::Nx2FastDraw::g_extended_dynamic_state.load(std::memory_order_relaxed)) {
+        switch (method) {
+        case MAXWELL3D_REG_INDEX(gl_cull_face):
+        case MAXWELL3D_REG_INDEX(gl_cull_test_enabled):
+        case MAXWELL3D_REG_INDEX(gl_front_face):
+        case MAXWELL3D_REG_INDEX(depth_test_func):
+        case MAXWELL3D_REG_INDEX(depth_test_enable):
+        case MAXWELL3D_REG_INDEX(depth_write_enabled):
+        case MAXWELL3D_REG_INDEX(depth_bounds_enable):
+        case MAXWELL3D_REG_INDEX(stencil_enable):
+        case MAXWELL3D_REG_INDEX(stencil_two_side_enable):
+        case MAXWELL3D_REG_INDEX(stencil_front_ref):
+        case MAXWELL3D_REG_INDEX(stencil_front_mask):
+        case MAXWELL3D_REG_INDEX(stencil_front_func_mask):
+        case MAXWELL3D_REG_INDEX(stencil_back_ref):
+        case MAXWELL3D_REG_INDEX(stencil_back_mask):
+        case MAXWELL3D_REG_INDEX(stencil_back_func_mask):
+            return true;
+        default:
+            break;
+        }
+    }
+    if (method == MAXWELL3D_REG_INDEX(viewport_clip_control) &&
+        VideoCommon::Nx2FastDraw::g_dynamic_depth_clamp.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    return false;
 }
 
 bool Maxwell3D::IsFastDrawVertexBuffer(u32 method) {
@@ -1174,30 +1236,33 @@ void Maxwell3D::ProcessCBBind(size_t stage_index) {
         return; // slot field is 5 bits; the state array holds 18
     }
     auto& buffer = state.shader_stages[stage_index].const_buffers[bind_data.shader_slot];
-    if (VideoCommon::Nx2FastDraw::Enabled() &&
-        (buffer.enabled != (bind_data.valid.Value() != 0) ||
-         buffer.address != regs.const_buffer.Address() || buffer.size != regs.const_buffer.size)) {
+    const bool is_enabled = bind_data.valid.Value() != 0;
+    const GPUVAddr gpu_addr = regs.const_buffer.Address();
+    const u32 size = regs.const_buffer.size;
+    const bool changed =
+        buffer.enabled != is_enabled || buffer.address != gpu_addr || buffer.size != size;
+    if (!changed && Settings::values.fast_state_filtering.GetValue() &&
+        !VideoCommon::ListMacroTrace::g_enabled) {
+        return;
+    }
+    if (VideoCommon::Nx2FastDraw::Enabled() && changed) {
         VideoCommon::Nx2FastDraw::NoteBind(stage_index, bind_data.shader_slot);
     }
-    buffer.enabled = bind_data.valid.Value() != 0;
+    buffer.enabled = is_enabled;
     if (VideoCommon::ListMacroTrace::g_enabled && buffer.enabled) {
         VideoCommon::ListMacroTrace::NoteConstBufferBind(
-            static_cast<u32>(stage_index), bind_data.shader_slot, regs.const_buffer.Address(),
-            regs.const_buffer.size);
+            static_cast<u32>(stage_index), bind_data.shader_slot, gpu_addr, size);
     }
-    buffer.address = regs.const_buffer.Address();
-    buffer.size = regs.const_buffer.size;
+    buffer.address = gpu_addr;
+    buffer.size = size;
     if (render_view_writes) [[unlikely]] {
         render_view_writes->NoteBind(stage_index, bind_data.shader_slot);
     }
 
-    const bool is_enabled = bind_data.valid.Value() != 0;
     if (!is_enabled) {
         rasterizer->DisableGraphicsUniformBuffer(stage_index, bind_data.shader_slot);
         return;
     }
-    const GPUVAddr gpu_addr = regs.const_buffer.Address();
-    const u32 size = regs.const_buffer.size;
     rasterizer->BindGraphicsUniformBuffer(stage_index, bind_data.shader_slot, gpu_addr, size);
 }
 
@@ -1725,7 +1790,11 @@ void Maxwell3D::FrontWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 met
     if (VideoCommon::MmeCapture::active) {
         FrontCaptureMmeWrite(fs, method, value, from_macro);
     }
-    if (!execution_mask[method]) {
+    const bool treat_as_state =
+        !execution_mask[method] ||
+        (method == MAXWELL3D_REG_INDEX(index_buffer.first) &&
+         Settings::values.fast_state_filtering.GetValue());
+    if (treat_as_state) {
         // Nothing would change on the back: CallMethod and ConsumeSinkImpl skip same-value state
         // writes, and the shadow RAM (tracked by default) holds the value already.
         if (fs.regs[method] == value && shadow_kept && fs.skip_same) {
@@ -1787,10 +1856,10 @@ void Maxwell3D::FrontWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 met
         fs.sink_pending = false;
     } else {
         split.Method(this, method, argument, is_last_call, nullptr, Writes::Noted);
-        fs.sink_pending = !execution_mask[method];
+        fs.sink_pending = treat_as_state;
     }
     // A write the back only keeps for later (its method sink) runs nothing there yet.
-    if (from_macro || execution_mask[method]) {
+    if (from_macro || !treat_as_state) {
         FrontNoteWrites(split, fs, method, 1);
     }
     if (method == MAXWELL3D_REG_INDEX(report_semaphore.query)) {

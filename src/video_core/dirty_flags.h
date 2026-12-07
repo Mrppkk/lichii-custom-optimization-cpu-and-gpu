@@ -34,6 +34,7 @@ enum : u8 {
     RescaleScissors,
 
     VertexBuffers,
+    VertexStreamStrides,
     VertexBuffer0,
     VertexBuffer31 = VertexBuffer0 + 31,
 
