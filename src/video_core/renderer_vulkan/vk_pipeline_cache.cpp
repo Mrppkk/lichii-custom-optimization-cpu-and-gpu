@@ -2267,6 +2267,17 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
         }
     };
 
+    if (is_menu_background) {
+        // Let boot prebuild and initial frames settle before streaming GPL libraries.
+        for (int i = 0; i < 40; ++i) {
+            if (stop_loading.stop_requested() ||
+                menu_prewarm_pause_requested.load(std::memory_order_relaxed)) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        }
+    }
+
     const size_t hw = std::thread::hardware_concurrency();
     size_t cpu_threads = is_menu_background ? (hw >= 6 ? 2 : 1) : 1;
     size_t driver_threads = 1;
