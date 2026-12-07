@@ -199,7 +199,7 @@ Scheduler::~Scheduler() {
 u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
                      std::source_location location) {
     JoinRecorders();
-    if (state.renderpass) {
+    if (state.renderpass || state.dynamic_rendering) {
         CountRenderPassEnd(location.file_name(), location.line());
     }
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
@@ -282,7 +282,7 @@ bool Scheduler::WaitSubmitted(u64 tick) {
 void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
                        std::source_location location) {
     JoinRecorders();
-    if (state.renderpass) {
+    if (state.renderpass || state.dynamic_rendering) {
         CountRenderPassEnd(location.file_name(), location.line());
     }
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
@@ -411,6 +411,7 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
     const VkExtent2D render_area = framebuffer->RenderArea();
     ++render_pass_serial;
     state.renderpass = renderpass;
+    state.dynamic_rendering = false;
     state.framebuffer = framebuffer_handle;
     state.render_area = render_area;
 
@@ -461,12 +462,146 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
     framebuffer->MarkResolveShadowsUpToDate();
 }
 
-void Scheduler::RealizeDeferredClear() {
+void Scheduler::BeginDynamicRenderingImpl(const Framebuffer* framebuffer, u32 color_clear_mask,
+                                          const std::array<VkClearValue, 8>* color_values,
+                                          bool depth_stencil_clear,
+                                          const VkClearValue* depth_stencil_value,
+                                          u32 color_discard_mask, bool depth_stencil_discard) {
+    if (VideoCommon::Nx2Profile::Enabled()) {
+        g_profile_renderpasses.fetch_add(1, std::memory_order_relaxed);
+    }
+    const VkFramebuffer framebuffer_handle = framebuffer->Handle();
+    const VkExtent2D render_area = framebuffer->RenderArea();
+    const u32 layers = framebuffer->Layers();
+    const u32 color_count = framebuffer->ColorAttachmentCount();
+    const auto color_views = framebuffer->ColorViews();
+    const auto color_resolve_views = framebuffer->ColorResolveViews();
+    const VkImageView depth_view = framebuffer->DepthView();
+    const VkImageView depth_resolve_view = framebuffer->DepthResolveView();
+    const bool has_depth = depth_view != VK_NULL_HANDLE && framebuffer->HasAspectDepthBit();
+    const bool has_stencil = depth_view != VK_NULL_HANDLE && framebuffer->HasAspectStencilBit();
+    const VkResolveModeFlagBits depth_resolve_mode = framebuffer->DepthResolveMode();
+    const VkResolveModeFlagBits stencil_resolve_mode = framebuffer->StencilResolveMode();
+
+    ++render_pass_serial;
+    state.renderpass = VK_NULL_HANDLE;
+    state.dynamic_rendering = true;
+    state.framebuffer = framebuffer_handle;
+    state.render_area = render_area;
+
+    if (GPU::Logging::IsActive() && Settings::values.gpu_log_vulkan_calls.GetValue()) {
+        const std::string render_pass_info =
+            fmt::format("dynamicRendering renderArea={}x{}, numImages={}", render_area.width,
+                        render_area.height, framebuffer->NumImages());
+        GPU::Logging::GPULogger::GetInstance().LogRenderPassBegin(render_pass_info);
+    }
+
+    std::array<VkRenderingAttachmentInfo, 8> color_attachments{};
+    for (u32 slot = 0; slot < color_count; ++slot) {
+        const bool has_view = color_views[slot] != VK_NULL_HANDLE;
+        const bool has_resolve = has_view && color_resolve_views[slot] != VK_NULL_HANDLE;
+        color_attachments[slot] = VkRenderingAttachmentInfo{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .pNext = nullptr,
+            .imageView = color_views[slot],
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .resolveMode = has_resolve ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
+            .resolveImageView = has_resolve ? color_resolve_views[slot] : VK_NULL_HANDLE,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = (color_clear_mask & (1u << slot)) != 0 ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                                             : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = (color_discard_mask & (1u << slot)) != 0 ? VK_ATTACHMENT_STORE_OP_DONT_CARE
+                                                                : VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = color_values ? (*color_values)[slot] : VkClearValue{},
+        };
+    }
+    const VkAttachmentLoadOp ds_load_op =
+        depth_stencil_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+    const VkAttachmentStoreOp ds_store_op =
+        depth_stencil_discard ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+    const VkClearValue ds_clear = depth_stencil_value ? *depth_stencil_value : VkClearValue{};
+    const bool has_ds_resolve = depth_resolve_view != VK_NULL_HANDLE;
+
+    const VkRenderingAttachmentInfo depth_attachment{
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .pNext = nullptr,
+        .imageView = has_depth ? depth_view : VK_NULL_HANDLE,
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .resolveMode = has_ds_resolve ? depth_resolve_mode : VK_RESOLVE_MODE_NONE,
+        .resolveImageView = has_ds_resolve ? depth_resolve_view : VK_NULL_HANDLE,
+        .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .loadOp = ds_load_op,
+        .storeOp = ds_store_op,
+        .clearValue = ds_clear,
+    };
+    const VkRenderingAttachmentInfo stencil_attachment{
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .pNext = nullptr,
+        .imageView = has_stencil ? depth_view : VK_NULL_HANDLE,
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .resolveMode = has_ds_resolve ? stencil_resolve_mode : VK_RESOLVE_MODE_NONE,
+        .resolveImageView = has_ds_resolve ? depth_resolve_view : VK_NULL_HANDLE,
+        .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .loadOp = ds_load_op,
+        .storeOp = ds_store_op,
+        .clearValue = ds_clear,
+    };
+
+    const bool after_compute = std::exchange(compute_writes_pending, false);
+    Record([render_area, layers, color_count, color_attachments, has_depth, has_stencil,
+            depth_attachment, stencil_attachment, after_compute](vk::CommandBuffer cmdbuf) {
+        if (after_compute) {
+            static constexpr VkMemoryBarrier COMPUTE_TO_GRAPHICS{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, COMPUTE_TO_GRAPHICS);
+        }
+        const VkRenderingInfo rendering_info{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .renderArea =
+                {
+                    .offset = {.x = 0, .y = 0},
+                    .extent = render_area,
+                },
+            .layerCount = layers,
+            .viewMask = 0,
+            .colorAttachmentCount = color_count,
+            .pColorAttachments = color_count != 0 ? color_attachments.data() : nullptr,
+            .pDepthAttachment = has_depth ? &depth_attachment : nullptr,
+            .pStencilAttachment = has_stencil ? &stencil_attachment : nullptr,
+        };
+        cmdbuf.BeginRendering(rendering_info);
+    });
+    num_renderpass_images = framebuffer->NumImages();
+    renderpass_images = framebuffer->Images();
+    renderpass_image_ranges = framebuffer->ImageRanges();
+    framebuffer->MarkResolveShadowsUpToDate();
+}
+
+void Scheduler::RealizeDeferredClear(bool force_legacy_renderpass) {
     if (deferred_clear.framebuffer == nullptr) {
         return;
     }
     const DeferredClear dc = deferred_clear;
     deferred_clear = {};
+
+    const u32 color_discard_mask =
+        dc.framebuffer->DiscardsMsaaColor() ? dc.color_clear_mask : 0u;
+    const bool depth_stencil_discard =
+        dc.depth_stencil && dc.framebuffer->DiscardsMsaaDepthStencil();
+    if (!force_legacy_renderpass && device.UseDynamicRendering()) {
+        EndRenderPass();
+        BeginDynamicRenderingImpl(dc.framebuffer, dc.color_clear_mask, &dc.color_values,
+                                  dc.depth_stencil, &dc.depth_stencil_value, color_discard_mask,
+                                  depth_stencil_discard);
+        return;
+    }
 
     std::array<VkClearValue, 9> clear_values{};
     u32 count = 0;
@@ -480,10 +615,6 @@ void Scheduler::RealizeDeferredClear() {
     if (base.depth_format != VideoCore::Surface::PixelFormat::Invalid) {
         clear_values[count++] = dc.depth_stencil_value;
     }
-    const u32 color_discard_mask =
-        dc.framebuffer->DiscardsMsaaColor() ? dc.color_clear_mask : 0u;
-    const bool depth_stencil_discard =
-        dc.depth_stencil && dc.framebuffer->DiscardsMsaaDepthStencil();
     const VkRenderPass renderpass = dc.framebuffer->RenderPassVariant(
         dc.color_clear_mask, dc.depth_stencil, color_discard_mask, depth_stencil_discard);
     EndRenderPass();
@@ -530,38 +661,38 @@ void Scheduler::FlushDeferredClear() {
     EndRenderPass();
 }
 
-void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, std::source_location location) {
+void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, std::source_location location,
+                                  bool force_legacy_renderpass) {
     JoinRecorders();
+    const bool want_dynamic = !force_legacy_renderpass && device.UseDynamicRendering();
     if (deferred_clear.framebuffer == framebuffer) {
-        RealizeDeferredClear();
+        RealizeDeferredClear(force_legacy_renderpass);
         return;
     }
-    const VkRenderPass renderpass = framebuffer->RenderPass();
     const VkFramebuffer framebuffer_handle = framebuffer->Handle();
     const VkExtent2D render_area = framebuffer->RenderArea();
-    // A draw continues the active pass whenever the same framebuffer and area are bound. The
-    // render-pass *variant* (a deferred clear's loadOp=CLEAR form) is only meaningful at begin -
-    // loadOps are applied once, and the base/variant passes are render-pass-compatible (only
-    // loadOp/storeOp differ). Comparing the exact handle here made every draw after a deferred
-    // clear restart the pass and re-LOAD what was just CLEARed (~118 MB of attachment traffic per
-    // world-target turn). The framebuffer handle already fixes the attachment structure and key,
-    // so it is the correct identity to compare.
-    if (state.renderpass && framebuffer_handle == state.framebuffer &&
+    // A draw continues the active pass whenever the same framebuffer, mode and area are bound.
+    if ((state.renderpass != VK_NULL_HANDLE || state.dynamic_rendering) &&
+        state.dynamic_rendering == want_dynamic && framebuffer_handle == state.framebuffer &&
         render_area.width == state.render_area.width &&
         render_area.height == state.render_area.height) {
         return;
     }
-    if (state.renderpass) {
+    if (state.renderpass != VK_NULL_HANDLE || state.dynamic_rendering) {
         CountRenderPassEnd(location.file_name(), location.line());
     }
     // Ends any active pass and realizes a deferred clear
     EndRenderPass();
-    BeginRenderPassImpl(framebuffer, renderpass, nullptr, 0);
+    if (want_dynamic) {
+        BeginDynamicRenderingImpl(framebuffer, 0, nullptr, false, nullptr, 0, false);
+    } else {
+        BeginRenderPassImpl(framebuffer, framebuffer->RenderPass(), nullptr, 0);
+    }
 }
 
 void Scheduler::RequestOutsideRenderPassOperationContext(std::source_location location) {
     JoinRecorders();
-    if (state.renderpass) {
+    if (state.renderpass || state.dynamic_rendering) {
         CountRenderPassEnd(location.file_name(), location.line());
     }
     EndRenderPass();
@@ -1290,9 +1421,10 @@ void Scheduler::EndPendingOperations() {
 void Scheduler::EndRenderPass()
     {
         RealizeDeferredClear();
-        if (!state.renderpass) {
+        if (!state.renderpass && !state.dynamic_rendering) {
             return;
         }
+        const bool was_dynamic = state.dynamic_rendering;
         ++recording_epoch;
         fragment_barrier.Reset();
         render_pass_has_stores = false;
@@ -1312,6 +1444,7 @@ void Scheduler::EndRenderPass()
         Record([this, render_area = state.render_area, num_images = num_renderpass_images,
                        images = renderpass_images,
                        ranges = renderpass_image_ranges,
+                       was_dynamic,
                        has_transform_feedback = device.IsExtTransformFeedbackSupported()](
                           vk::CommandBuffer cmdbuf) {
             std::array<VkImageMemoryBarrier, 9> barriers;
@@ -1350,7 +1483,11 @@ void Scheduler::EndRenderPass()
                 };
             }
             TracePassEnd(cmdbuf, render_area);
-            cmdbuf.EndRenderPass();
+            if (was_dynamic) {
+                cmdbuf.EndRendering();
+            } else {
+                cmdbuf.EndRenderPass();
+            }
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
                                    0, nullptr, nullptr, vk::Span(barriers.data(), num_images));
@@ -1368,6 +1505,8 @@ void Scheduler::EndRenderPass()
         });
 
         state.renderpass = VkRenderPass{};
+        state.dynamic_rendering = false;
+        state.framebuffer = VK_NULL_HANDLE;
         num_renderpass_images = 0;
     }
 

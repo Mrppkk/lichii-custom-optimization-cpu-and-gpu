@@ -675,7 +675,10 @@ GraphicsPipeline::GraphicsPipeline(
                 spv_modules[stage] =
                     BuildGuestShader(device, spirv[stage], key.unique_hashes[stage + 1]);
             }
-            const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state, device))};
+            const VkRenderPass render_pass{
+                device.UseDynamicRendering()
+                    ? VK_NULL_HANDLE
+                    : render_pass_cache.Get(MakeRenderPassKey(key.state, device))};
             Validate();
             MakePipeline(render_pass);
         } catch (const Shader::Exception& exception) {
@@ -2550,12 +2553,56 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     }
 
+    const bool use_dynamic_rendering = render_pass == VK_NULL_HANDLE;
+    std::array<VkFormat, Maxwell::NumRenderTargets> dynamic_color_formats{};
+    VkFormat dynamic_depth_format{VK_FORMAT_UNDEFINED};
+    VkFormat dynamic_stencil_format{VK_FORMAT_UNDEFINED};
+    const u32 dynamic_color_count{
+        use_dynamic_rendering ? static_cast<u32>(NumAttachments(key.state)) : 0U};
+    if (use_dynamic_rendering) {
+        for (size_t index = 0; index < dynamic_color_count; ++index) {
+            const PixelFormat pf = DecodeFormat(key.state.color_formats[index]);
+            dynamic_color_formats[index] =
+                pf == PixelFormat::Invalid
+                    ? VK_FORMAT_UNDEFINED
+                    : MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, pf).format;
+        }
+        if (key.state.depth_enabled != 0) {
+            const auto depth_format{
+                static_cast<Tegra::DepthFormat>(key.state.depth_format.Value())};
+            const PixelFormat pf = PixelFormatFromDepthFormat(depth_format);
+            if (pf != PixelFormat::Invalid) {
+                const VkFormat vk_depth_format =
+                    MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, pf).format;
+                const auto surface_type = GetRenderPassSurfaceType(pf);
+                if (surface_type == VideoCore::Surface::SurfaceType::Depth ||
+                    surface_type == VideoCore::Surface::SurfaceType::DepthStencil) {
+                    dynamic_depth_format = vk_depth_format;
+                }
+                if (surface_type == VideoCore::Surface::SurfaceType::Stencil ||
+                    surface_type == VideoCore::Surface::SurfaceType::DepthStencil) {
+                    dynamic_stencil_format = vk_depth_format;
+                }
+            }
+        }
+    }
+    const VkPipelineRenderingCreateInfo rendering_ci{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .pNext = nullptr,
+        .viewMask = 0,
+        .colorAttachmentCount = dynamic_color_count,
+        .pColorAttachmentFormats =
+            dynamic_color_count != 0 ? dynamic_color_formats.data() : nullptr,
+        .depthAttachmentFormat = dynamic_depth_format,
+        .stencilAttachmentFormat = dynamic_stencil_format,
+    };
+
     const bool unoptimized = (flags & VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT) != 0;
     const auto trace_begin = std::chrono::steady_clock::now();
     TracePipelineBuild("BEGIN", "graphics", key.Hash(), key.unique_hashes, unoptimized);
     const VkGraphicsPipelineCreateInfo pipeline_ci{
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext = nullptr,
+        .pNext = use_dynamic_rendering ? &rendering_ci : nullptr,
         .flags = flags,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),

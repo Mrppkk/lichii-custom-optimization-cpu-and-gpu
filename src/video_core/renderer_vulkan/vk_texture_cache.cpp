@@ -5359,13 +5359,17 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
         const ImageView* const color_buffer = color_buffers[index];
         if (!color_buffer) {
             renderpass_key.color_formats[index] = PixelFormat::Invalid;
+            color_views[index] = VK_NULL_HANDLE;
             continue;
         }
         width = (std::min)(width, is_rescaled ? resolution.ScaleUp(color_buffer->size.width)
                                             : color_buffer->size.width);
         height = (std::min)(height, is_rescaled ? resolution.ScaleUp(color_buffer->size.height)
                                               : color_buffer->size.height);
-        attachments.push_back(color_buffer->RenderTarget());
+        const VkImageView rt_view = color_buffer->RenderTarget();
+        attachments.push_back(rt_view);
+        color_views[index] = rt_view;
+        color_attachment_count = static_cast<u32>(index + 1);
         renderpass_key.color_formats[index] = color_buffer->format;
         num_layers = (std::min)(num_layers, color_buffer->range.extent.layers);
         images[num_images] = color_buffer->ImageHandle();
@@ -5382,7 +5386,9 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
                                             : depth_buffer->size.width);
         height = (std::min)(height, is_rescaled ? resolution.ScaleUp(depth_buffer->size.height)
                                               : depth_buffer->size.height);
-        attachments.push_back(depth_buffer->RenderTarget());
+        const VkImageView ds_view = depth_buffer->RenderTarget();
+        attachments.push_back(ds_view);
+        depth_view = ds_view;
         renderpass_key.depth_format = depth_buffer->format;
         num_layers = (std::min)(num_layers, depth_buffer->range.extent.layers);
         images[num_images] = depth_buffer->ImageHandle();
@@ -5443,8 +5449,10 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
             const VkFormat vk_format =
                 MaxwellToVK::SurfaceFormat(runtime.device, FormatType::Optimal, true, format).format;
             const VkImage msaa_image = images[rt_map[index]];
-            attachments.push_back(runtime.GetOrCreateResolveShadow(
-                msaa_image, vk_format, render_area, layers, VK_IMAGE_ASPECT_COLOR_BIT));
+            const VkImageView resolve_view = runtime.GetOrCreateResolveShadow(
+                msaa_image, vk_format, render_area, layers, VK_IMAGE_ASPECT_COLOR_BIT);
+            attachments.push_back(resolve_view);
+            color_resolve_views[index] = resolve_view;
             resolve_shadow_images[num_resolve_shadows++] = msaa_image;
         }
     }
@@ -5454,8 +5462,14 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
             MaxwellToVK::SurfaceFormat(runtime.device, FormatType::Optimal, true,
                                        renderpass_key.depth_format)
                 .format;
-        attachments.push_back(runtime.GetOrCreateResolveShadow(depth_image, vk_format, render_area,
-                                                               layers, depth_aspect_mask));
+        const VkImageView ds_resolve_view = runtime.GetOrCreateResolveShadow(
+            depth_image, vk_format, render_area, layers, depth_aspect_mask);
+        attachments.push_back(ds_resolve_view);
+        depth_resolve_view = ds_resolve_view;
+        const auto resolve_modes =
+            GetDepthStencilResolveModes(runtime.device, renderpass_key.depth_format);
+        depth_resolve_mode = resolve_modes.depth;
+        stencil_resolve_mode = resolve_modes.stencil;
         resolve_shadow_images[num_resolve_shadows++] = depth_image;
     }
 

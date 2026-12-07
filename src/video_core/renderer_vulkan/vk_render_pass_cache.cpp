@@ -18,28 +18,19 @@ namespace {
 using VideoCore::Surface::PixelFormat;
 using VideoCore::Surface::SurfaceType;
 
-        constexpr SurfaceType GetSurfaceType(PixelFormat format) {
-            switch (format) {
-                // Depth formats
-                case PixelFormat::D16_UNORM:
-                case PixelFormat::D32_FLOAT:
-                case PixelFormat::X8_D24_UNORM:
-                    return SurfaceType::Depth;
+        struct ResolveAspects {
+            bool depth;
+            bool stencil;
+        };
 
-                    // Stencil formats
-                case PixelFormat::S8_UINT:
-                    return SurfaceType::Stencil;
-
-                    // Depth+Stencil formats
-                case PixelFormat::D24_UNORM_S8_UINT:
-                case PixelFormat::S8_UINT_D24_UNORM:
-                case PixelFormat::D32_FLOAT_S8_UINT:
-                    return SurfaceType::DepthStencil;
-
-                    // Everything else is a color texture
-                default:
-                    return SurfaceType::ColorTexture;
-            }
+        constexpr ResolveAspects GetResolveAspects(PixelFormat format) {
+            const SurfaceType surface_type = GetRenderPassSurfaceType(format);
+            return ResolveAspects{
+                .depth = surface_type == SurfaceType::Depth ||
+                         surface_type == SurfaceType::DepthStencil,
+                .stencil = surface_type == SurfaceType::Stencil ||
+                           surface_type == SurfaceType::DepthStencil,
+            };
         }
 
         VkAttachmentDescription AttachmentDescription(const Device& device, PixelFormat format,
@@ -48,7 +39,7 @@ using VideoCore::Surface::SurfaceType;
                                                       VkAttachmentStoreOp store_op) {
             using MaxwellToVK::SurfaceFormat;
 
-            const SurfaceType surface_type = GetSurfaceType(format);
+            const SurfaceType surface_type = GetRenderPassSurfaceType(format);
             const bool has_stencil = surface_type == SurfaceType::DepthStencil ||
                                      surface_type == SurfaceType::Stencil;
 
@@ -64,55 +55,53 @@ using VideoCore::Surface::SurfaceType;
                 .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
             };
         }
-
-        struct ResolveAspects {
-            bool depth;
-            bool stencil;
-        };
-
-        struct ResolveModes {
-            VkResolveModeFlagBits depth;
-            VkResolveModeFlagBits stencil;
-        };
-
-        constexpr ResolveAspects GetResolveAspects(PixelFormat format) {
-            const SurfaceType surface_type = GetSurfaceType(format);
-            return ResolveAspects{
-                .depth = surface_type == SurfaceType::Depth ||
-                         surface_type == SurfaceType::DepthStencil,
-                .stencil = surface_type == SurfaceType::Stencil ||
-                           surface_type == SurfaceType::DepthStencil,
-            };
-        }
-
-        ResolveModes PickResolveModes(const Device& device, PixelFormat format) {
-            constexpr VkResolveModeFlagBits mode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-
-            const ResolveAspects aspects = GetResolveAspects(format);
-            const bool depth_mode_supported = (device.GetDepthResolveModes() & mode) != 0;
-            const bool stencil_mode_supported = (device.GetStencilResolveModes() & mode) != 0;
-
-            ResolveModes modes{
-                .depth = VK_RESOLVE_MODE_NONE,
-                .stencil = VK_RESOLVE_MODE_NONE,
-            };
-            if (aspects.depth && depth_mode_supported) {
-                modes.depth = mode;
-            }
-            if (aspects.stencil && stencil_mode_supported) {
-                modes.stencil = mode;
-            }
-            if (modes.depth == modes.stencil || device.SupportsIndependentResolveNone()) {
-                return modes;
-            }
-            if (modes.depth != VK_RESOLVE_MODE_NONE && stencil_mode_supported) {
-                modes.stencil = mode;
-            } else if (modes.stencil != VK_RESOLVE_MODE_NONE && depth_mode_supported) {
-                modes.depth = mode;
-            }
-            return modes;
-        }
     } // Anonymous namespace
+
+SurfaceType GetRenderPassSurfaceType(PixelFormat format) {
+    switch (format) {
+    case PixelFormat::D16_UNORM:
+    case PixelFormat::D32_FLOAT:
+    case PixelFormat::X8_D24_UNORM:
+        return SurfaceType::Depth;
+    case PixelFormat::S8_UINT:
+        return SurfaceType::Stencil;
+    case PixelFormat::D24_UNORM_S8_UINT:
+    case PixelFormat::S8_UINT_D24_UNORM:
+    case PixelFormat::D32_FLOAT_S8_UINT:
+        return SurfaceType::DepthStencil;
+    default:
+        return SurfaceType::ColorTexture;
+    }
+}
+
+DepthStencilResolveModes GetDepthStencilResolveModes(const Device& device,
+                                                     PixelFormat depth_format) {
+    constexpr VkResolveModeFlagBits mode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+
+    const ResolveAspects aspects = GetResolveAspects(depth_format);
+    const bool depth_mode_supported = (device.GetDepthResolveModes() & mode) != 0;
+    const bool stencil_mode_supported = (device.GetStencilResolveModes() & mode) != 0;
+
+    DepthStencilResolveModes modes{
+        .depth = VK_RESOLVE_MODE_NONE,
+        .stencil = VK_RESOLVE_MODE_NONE,
+    };
+    if (aspects.depth && depth_mode_supported) {
+        modes.depth = mode;
+    }
+    if (aspects.stencil && stencil_mode_supported) {
+        modes.stencil = mode;
+    }
+    if (modes.depth == modes.stencil || device.SupportsIndependentResolveNone()) {
+        return modes;
+    }
+    if (modes.depth != VK_RESOLVE_MODE_NONE && stencil_mode_supported) {
+        modes.stencil = mode;
+    } else if (modes.stencil != VK_RESOLVE_MODE_NONE && depth_mode_supported) {
+        modes.depth = mode;
+    }
+    return modes;
+}
 
 bool SupportsDepthStencilResolve(const Device& device, PixelFormat depth_format) {
     if (depth_format == PixelFormat::Invalid || !device.IsKhrDepthStencilResolveSupported()) {
@@ -122,7 +111,7 @@ bool SupportsDepthStencilResolve(const Device& device, PixelFormat depth_format)
     if (!aspects.depth && !aspects.stencil) {
         return false;
     }
-    const ResolveModes modes = PickResolveModes(device, depth_format);
+    const DepthStencilResolveModes modes = GetDepthStencilResolveModes(device, depth_format);
     if ((aspects.depth && modes.depth == VK_RESOLVE_MODE_NONE) ||
         (aspects.stencil && modes.stencil == VK_RESOLVE_MODE_NONE)) {
         return false;
@@ -275,7 +264,8 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
         }
         const VkAttachmentReference2 depth_reference2 = promote(depth_reference);
         const VkAttachmentReference2 depth_resolve_reference2 = promote(depth_resolve_reference);
-        const ResolveModes resolve_modes = PickResolveModes(*device, key.depth_format);
+        const DepthStencilResolveModes resolve_modes =
+            GetDepthStencilResolveModes(*device, key.depth_format);
         const VkSubpassDescriptionDepthStencilResolve depth_stencil_resolve{
             .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE,
             .pNext = nullptr,

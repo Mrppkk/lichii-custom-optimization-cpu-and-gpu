@@ -63,6 +63,17 @@ namespace Vulkan {
 
 class Device;
 
+struct DepthStencilResolveModes {
+    VkResolveModeFlagBits depth;
+    VkResolveModeFlagBits stencil;
+};
+
+[[nodiscard]] VideoCore::Surface::SurfaceType GetRenderPassSurfaceType(
+    VideoCore::Surface::PixelFormat format);
+
+[[nodiscard]] DepthStencilResolveModes GetDepthStencilResolveModes(
+    const Device& device, VideoCore::Surface::PixelFormat depth_format);
+
 [[nodiscard]] bool SupportsDepthStencilResolve(const Device& device,
                                                VideoCore::Surface::PixelFormat depth_format);
 

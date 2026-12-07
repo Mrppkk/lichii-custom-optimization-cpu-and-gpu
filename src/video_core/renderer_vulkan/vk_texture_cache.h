@@ -491,6 +491,34 @@ public:
         return discard_msaa_depth_stencil;
     }
 
+    [[nodiscard]] u32 ColorAttachmentCount() const noexcept {
+        return color_attachment_count;
+    }
+
+    [[nodiscard]] const std::array<VkImageView, NUM_RT>& ColorViews() const noexcept {
+        return color_views;
+    }
+
+    [[nodiscard]] const std::array<VkImageView, NUM_RT>& ColorResolveViews() const noexcept {
+        return color_resolve_views;
+    }
+
+    [[nodiscard]] VkImageView DepthView() const noexcept {
+        return depth_view;
+    }
+
+    [[nodiscard]] VkImageView DepthResolveView() const noexcept {
+        return depth_resolve_view;
+    }
+
+    [[nodiscard]] VkResolveModeFlagBits DepthResolveMode() const noexcept {
+        return depth_resolve_mode;
+    }
+
+    [[nodiscard]] VkResolveModeFlagBits StencilResolveMode() const noexcept {
+        return stencil_resolve_mode;
+    }
+
     /// Records that a render pass has begun, so its resolve attachments will hold valid contents
     /// once it ends.
     void MarkResolveShadowsUpToDate() const;
@@ -518,6 +546,13 @@ private:
     RenderPassCache* render_pass_cache{nullptr};
     bool discard_msaa_color{};
     bool discard_msaa_depth_stencil{};
+    u32 color_attachment_count = 0;
+    std::array<VkImageView, NUM_RT> color_views{};
+    std::array<VkImageView, NUM_RT> color_resolve_views{};
+    VkImageView depth_view{VK_NULL_HANDLE};
+    VkImageView depth_resolve_view{VK_NULL_HANDLE};
+    VkResolveModeFlagBits depth_resolve_mode{VK_RESOLVE_MODE_NONE};
+    VkResolveModeFlagBits stencil_resolve_mode{VK_RESOLVE_MODE_NONE};
     mutable std::array<u32, NUM_MEMOIZED_RENDER_PASS_VARIANTS> variant_keys{};
     mutable std::array<VkRenderPass, NUM_MEMOIZED_RENDER_PASS_VARIANTS> variant_render_passes{};
     mutable u32 num_memoized_variants{};

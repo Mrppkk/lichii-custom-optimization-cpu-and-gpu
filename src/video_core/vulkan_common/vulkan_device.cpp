@@ -971,6 +971,15 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 #endif
     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
 
+    if (extensions.dynamic_rendering &&
+        (dld.vkCmdBeginRendering == nullptr || dld.vkCmdEndRendering == nullptr)) {
+        extensions.dynamic_rendering = false;
+    }
+    use_dynamic_rendering =
+        extensions.dynamic_rendering && Settings::values.use_dynamic_rendering.GetValue();
+    LOG_INFO(Render_Vulkan, "VK_KHR_dynamic_rendering: {} (active={})",
+             extensions.dynamic_rendering ? "enabled" : "unavailable", use_dynamic_rendering);
+
     graphics_queue = logical.GetQueue(graphics_family);
     present_queue = logical.GetQueue(present_family);
 
@@ -2385,6 +2394,11 @@ void Device::RemoveUnsuitableExtensions() {
     // VK_KHR_maintenance8
     extensions.maintenance8 = loaded_extensions.contains(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     RemoveExtensionIfUnsuitable(extensions.maintenance8, VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+
+    // VK_KHR_dynamic_rendering
+    extensions.dynamic_rendering = features.dynamic_rendering.dynamicRendering == VK_TRUE;
+    RemoveExtensionFeatureIfUnsuitable(extensions.dynamic_rendering, features.dynamic_rendering,
+                                       VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 
     // VK_KHR_synchronization2
     extensions.synchronization2 = features.synchronization2.synchronization2;

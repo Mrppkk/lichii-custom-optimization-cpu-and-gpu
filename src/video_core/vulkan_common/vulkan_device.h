@@ -50,6 +50,7 @@ VK_DEFINE_HANDLE(VmaPool)
     FEATURE(KHR, VulkanMemoryModel, VULKAN_MEMORY_MODEL, vulkan_memory_model)
 
 #define FOR_EACH_VK_FEATURE_1_3(FEATURE)                                                           \
+    FEATURE(KHR, DynamicRendering, DYNAMIC_RENDERING, dynamic_rendering)                           \
     FEATURE(EXT, ImageRobustness, IMAGE_ROBUSTNESS, robust_image_access)                           \
     FEATURE(EXT, ShaderDemoteToHelperInvocation, SHADER_DEMOTE_TO_HELPER_INVOCATION,               \
             shader_demote_to_helper_invocation)                                                    \
@@ -1121,6 +1122,16 @@ FN_MAX_LIMIT_LIST
         return extensions.synchronization2;
     }
 
+    /// Returns true if the device supports Vulkan dynamic rendering.
+    bool IsDynamicRenderingSupported() const {
+        return extensions.dynamic_rendering;
+    }
+
+    /// Returns true if dynamic rendering is enabled for this device session.
+    bool UseDynamicRendering() const noexcept {
+        return use_dynamic_rendering;
+    }
+
     /// Returns the minimum supported version of SPIR-V.
     u32 SupportedSpirvVersion() const {
         if (instance_version >= VK_API_VERSION_1_3) {
@@ -1546,6 +1557,7 @@ private:
     bool dynamic_state3_alpha_to_coverage{};
     bool dynamic_state3_alpha_to_one{};
     bool supports_conditional_barriers{};      ///< Allows barriers in conditional control flow.
+    bool use_dynamic_rendering{};              ///< Whether dynamic rendering is active for this device.
     mutable std::atomic<size_t> custom_border_color_samplers_used{};
     u64 device_access_memory{};                ///< Total size of device local memory in bytes.
     u32 sets_per_pool{};                       ///< Sets per Description Pool

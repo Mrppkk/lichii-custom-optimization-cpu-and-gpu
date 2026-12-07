@@ -141,7 +141,8 @@ public:
 
     /// Requests to begin a renderpass.
     void RequestRenderpass(const Framebuffer* framebuffer,
-                           std::source_location location = std::source_location::current());
+                           std::source_location location = std::source_location::current(),
+                           bool force_legacy_renderpass = false);
 
     /// Defers a full-attachment color clear so it becomes the next render pass.
     bool DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot, const VkClearValue& value);
@@ -159,7 +160,7 @@ public:
 
     void DeferFragmentBarrier() {
         JoinRecorders();
-        fragment_barrier.Defer(state.renderpass != VK_NULL_HANDLE);
+        fragment_barrier.Defer(state.renderpass != VK_NULL_HANDLE || state.dynamic_rendering);
     }
 
     bool HasFragmentBarrier() const {
@@ -186,7 +187,7 @@ public:
     /// Returns true when a render pass is currently active in the scheduler state.
     bool IsRenderPassActive() const {
         JoinRecorders();
-        return state.renderpass != VK_NULL_HANDLE;
+        return state.renderpass != VK_NULL_HANDLE || state.dynamic_rendering;
     }
 
     /// Changes whenever a render pass begins or ends.
@@ -479,6 +480,7 @@ private:
         VkFramebuffer framebuffer{};
         VkExtent2D render_area = {0, 0};
         GraphicsPipeline* graphics_pipeline = nullptr;
+        bool dynamic_rendering = false;
         bool is_rescaling = false;
         bool rescaling_defined = false;
         bool mesh_layout = false;
@@ -499,8 +501,15 @@ private:
     void BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
                              const VkClearValue* clear_values, u32 clear_value_count);
 
+    /// Begins a dynamic rendering pass for the given framebuffer, optionally with clear values.
+    void BeginDynamicRenderingImpl(const Framebuffer* framebuffer, u32 color_clear_mask,
+                                   const std::array<VkClearValue, 8>* color_values,
+                                   bool depth_stencil_clear,
+                                   const VkClearValue* depth_stencil_value,
+                                   u32 color_discard_mask, bool depth_stencil_discard);
+
     /// If a deferred clear is pending.
-    void RealizeDeferredClear();
+    void RealizeDeferredClear(bool force_legacy_renderpass = false);
 
     void WorkerThread(std::stop_token stop_token);
 
