@@ -9,6 +9,7 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -614,7 +615,9 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
       use_asynchronous_shaders{Settings::values.use_asynchronous_shaders.GetValue()},
       use_vulkan_pipeline_cache{Settings::values.use_vulkan_driver_pipeline_cache.GetValue() &&
                                 !device_.DriverCachesPipelines()},
-      serialization_thread(1, "VkPipelineSerialization", {}, Common::ThreadPlacement::Background) {
+      serialization_thread(1, "VkPipelineSerialization", {}, Common::ThreadPlacement::Background),
+      gpl_cache{device_.UseGraphicsPipelineLibrary() ? std::make_unique<GplCache>(device_)
+                                                     : nullptr} {
     {
         std::scoped_lock lock{parity_mutex};
         boot_vs_spirv_hashes.clear();
@@ -1063,6 +1066,7 @@ PipelineCache::~PipelineCache() {
     Common::NoteShutdownProgress();
     DestroyPipelinesWithProgress(graphics_cache);
     DestroyPipelinesWithProgress(evicted_pipelines);
+    gpl_cache.reset();
     if (pipeline_binaries) {
         pipeline_binaries->LogCounts("at the end of the session");
         pipeline_binaries.reset();
@@ -1563,7 +1567,15 @@ void PipelineCache::ReturnPools(std::shared_ptr<ShaderPools> pools) {
 }
 
 void PipelineCache::StopBackgroundJobs() {
+    StopMenuPrewarm();
     scheduled_prebuild.reset();
+}
+
+void PipelineCache::StopMenuPrewarm() {
+    if (menu_prewarm_thread.joinable()) {
+        menu_prewarm_thread.request_stop();
+        menu_prewarm_thread.join();
+    }
 }
 
 // Set while this thread translates a cached graphics record: CreateGraphicsPipeline drops one
@@ -2197,9 +2209,9 @@ namespace {
 /// rescaling code of the shaders; the loop safety checks and the bloom fix change the SPIR-V; the
 /// debug setting adds a create flag. `persisted`: whether the builds outlive the run, so neither
 /// the marker nor the progress of a run whose builds were dropped is taken by one that keeps them.
-u64 WarmVariant(bool persisted) {
+u64 WarmVariant(bool persisted, bool gpl_enabled = false) {
     const auto& resolution = Settings::values.resolution_info;
-    const std::array<u64, 8> inputs{
+    const std::array<u64, 9> inputs{
         VideoCommon::ShaderWarm::EmissionStamp(),
         resolution.active ? 1ULL : 0ULL,
         resolution.up_scale,
@@ -2208,10 +2220,416 @@ u64 WarmVariant(bool persisted) {
         Settings::values.fix_bloom_effects.GetValue() ? 1ULL : 0ULL,
         Settings::values.renderer_debug.GetValue() ? 1ULL : 0ULL,
         persisted ? 1ULL : 0ULL,
+        gpl_enabled ? 1ULL : 0ULL,
     };
     return Common::CityHash64(reinterpret_cast<const char*>(inputs.data()), sizeof(inputs));
 }
 } // Anonymous namespace
+
+void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
+                                    bool is_menu_background,
+                                    const VideoCore::DiskResourceLoadCallback& callback) {
+    namespace ShaderWarm = VideoCommon::ShaderWarm;
+    const std::filesystem::path pairs_file = ShaderWarm::PairsWarmPath(title_id);
+    const std::string pairs_path = Common::FS::PathToUTF8String(pairs_file);
+    std::error_code ec;
+    if (!std::filesystem::exists(pairs_file, ec)) {
+        return;
+    }
+
+    const bool driver_cache = device.DriverCachesPipelines();
+    const bool vulkan_cache = use_vulkan_pipeline_cache && !vulkan_pipeline_cache_filename.empty();
+    const bool persisted = driver_cache || vulkan_cache;
+    const bool use_gpl = device.UseGraphicsPipelineLibrary();
+    const auto pairs_stamp = [&](u64 entries) {
+        return ShaderWarm::CurrentWarmStamp(pairs_file, entries, device.GetDriverVersion(),
+                                            device.GetDeviceID(), CACHE_VERSION,
+                                            WarmVariant(persisted, use_gpl));
+    };
+    const auto pairs_current = pairs_stamp(0);
+    const auto pairs_marker = ShaderWarm::ReadWarmMarker(pairs_file);
+    if (pairs_current && pairs_marker && pairs_marker->Matches(*pairs_current)) {
+        return;
+    }
+
+    const auto begin = std::chrono::steady_clock::now();
+    const size_t max_in_flight = is_menu_background ? 8 : 64;
+    const size_t checkpoint_interval = is_menu_background ? 256 : 512;
+
+    size_t cpu_threads = 1;
+    size_t driver_threads = 1;
+    if (!is_menu_background) {
+        const size_t hw = std::thread::hardware_concurrency();
+        const size_t total_boot_workers = hw > 2 ? hw - 1 : 2;
+        driver_threads = std::min<size_t>(2, total_boot_workers / 2);
+        cpu_threads = std::max<size_t>(1, total_boot_workers - driver_threads);
+    }
+
+    struct InFlightContext {
+        std::atomic<size_t> in_flight{0};
+        std::mutex mutex;
+        std::condition_variable cv;
+    };
+    auto inflight_ctx = std::make_shared<InFlightContext>();
+
+    struct InFlightToken {
+        std::shared_ptr<InFlightContext> ctx;
+        explicit InFlightToken(std::shared_ptr<InFlightContext> ctx_) : ctx{std::move(ctx_)} {
+            if (ctx) {
+                std::lock_guard lock{ctx->mutex};
+                ctx->in_flight.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        ~InFlightToken() {
+            if (ctx) {
+                {
+                    std::lock_guard lock{ctx->mutex};
+                    ctx->in_flight.fetch_sub(1, std::memory_order_relaxed);
+                }
+                ctx->cv.notify_all();
+            }
+        }
+        InFlightToken(const InFlightToken&) = delete;
+        InFlightToken& operator=(const InFlightToken&) = delete;
+        InFlightToken(InFlightToken&&) noexcept = default;
+        InFlightToken& operator=(InFlightToken&&) noexcept = default;
+    };
+
+    VideoCommon::ShaderJobScheduler pairs_scheduler(VideoCommon::ShaderJobConfig{
+        .cpu_threads = cpu_threads,
+        .driver_threads = driver_threads,
+        .name = is_menu_background ? "VkMenuPrewarm" : "VkPairsWarm",
+    });
+    const VideoCommon::ShaderJobBatch batch = pairs_scheduler.CreateBatch();
+
+    std::atomic<size_t> done{0};
+    std::atomic<size_t> total_built{0};
+    std::atomic<size_t> total_submitted{0};
+    bool skipped = false;
+    size_t pairs_entries = 0;
+    bool pairs_pending = false;
+    const u64 total_expected = ShaderWarm::ReadWarmCount(pairs_file);
+
+    LOG_INFO(Render_Vulkan,
+             "{}: streaming up to {} graphics pairs on {} workers ({} CPU, {} driver, GPL={}, "
+             "in-flight cap: {})",
+             is_menu_background ? "Menu shader pre-warm" : "Shader pairs precache", total_expected,
+             cpu_threads + driver_threads, cpu_threads, driver_threads, use_gpl, max_in_flight);
+
+    auto wait_for_slot = [&]() -> bool {
+        while (true) {
+            if (stop_loading.stop_requested() || ShaderWarm::TakeSkipWarm()) {
+                skipped = true;
+                return false;
+            }
+            {
+                std::unique_lock lock{inflight_ctx->mutex};
+                if (inflight_ctx->in_flight.load(std::memory_order_relaxed) < max_in_flight) {
+                    return true;
+                }
+                inflight_ctx->cv.wait_for(lock, std::chrono::milliseconds{50});
+            }
+            if (callback) {
+                callback(VideoCore::LoadCallbackStage::Warm, done.load(std::memory_order_relaxed),
+                         std::max(total_expected, total_submitted.load(std::memory_order_relaxed)));
+            }
+        }
+    };
+
+    auto wait_until_drained = [&]() -> bool {
+        while (true) {
+            if (stop_loading.stop_requested() || ShaderWarm::TakeSkipWarm()) {
+                skipped = true;
+                return false;
+            }
+            {
+                std::unique_lock lock{inflight_ctx->mutex};
+                if (inflight_ctx->in_flight.load(std::memory_order_relaxed) == 0) {
+                    return true;
+                }
+                inflight_ctx->cv.wait_for(lock, std::chrono::milliseconds{50});
+            }
+            if (callback) {
+                callback(VideoCore::LoadCallbackStage::Warm, done.load(std::memory_order_relaxed),
+                         std::max(total_expected, total_submitted.load(std::memory_order_relaxed)));
+            }
+        }
+    };
+
+    const std::filesystem::path progress_file = pairs_path + ".progress";
+    const std::filesystem::path progress_tmp = pairs_path + ".progress.tmp";
+
+    try {
+        std::ifstream file(pairs_file, std::ios::binary);
+        file.exceptions(std::ifstream::failbit);
+        const u64 file_size = static_cast<u64>(std::filesystem::file_size(pairs_file));
+        const std::streampos end_pos = static_cast<std::streamoff>(file_size);
+        std::array<char, 8> magic;
+        u32 version{};
+        file.read(magic.data(), magic.size())
+            .read(reinterpret_cast<char*>(&version), sizeof(version));
+        constexpr std::array<char, 8> expected_magic{'y', 'u', 'z', 'u', 'c', 'a', 'c', 'h'};
+        const auto& compatible = VideoCommon::CompatibleVulkanPipelineCacheVersions;
+        if (magic != expected_magic ||
+            (version != CACHE_VERSION &&
+             std::ranges::find(compatible, version) == compatible.end())) {
+            LOG_WARNING(Render_Vulkan,
+                        "Shader precache: {} is a version {} file, not {} or a compatible one",
+                        pairs_path, version, CACHE_VERSION);
+            throw std::runtime_error("wrong version");
+        }
+        std::unordered_set<u64> seen_pairs;
+        size_t read_since_checkpoint = 0;
+        if (std::filesystem::exists(progress_file, ec)) {
+            std::ifstream pfile(progress_file);
+            u64 p_size{};
+            u32 p_builder{};
+            u32 p_driver{};
+            u32 p_device{};
+            u64 p_tellg{};
+            size_t p_done{};
+            size_t p_built{};
+            if (pfile >> p_size >> p_builder >> p_driver >> p_device >> p_tellg >> p_done >>
+                p_built) {
+                if (p_size == file_size && p_builder == ShaderWarm::WarmBuilderVersion &&
+                    p_driver == device.GetDriverVersion() && p_device == device.GetDeviceID() &&
+                    p_tellg < file_size) {
+                    file.seekg(static_cast<std::streamoff>(p_tellg));
+                    done.store(p_done, std::memory_order_relaxed);
+                    total_built.store(p_built, std::memory_order_relaxed);
+                    total_submitted.store(p_done, std::memory_order_relaxed);
+                    pairs_entries = p_done;
+                    LOG_INFO(Render_Vulkan,
+                             "Shader precache: resuming graphics pairs from checkpoint (offset "
+                             "{}, {} done)",
+                             p_tellg, p_done);
+                }
+            }
+        }
+        while (file.good()) {
+            const std::streampos raw_pos = file.tellg();
+            if (raw_pos < 0 || static_cast<u64>(raw_pos) >= file_size) {
+                break;
+            }
+            u32 num_envs{};
+            file.read(reinterpret_cast<char*>(&num_envs), sizeof(num_envs));
+            if (num_envs != 2) {
+                LOG_WARNING(Render_Vulkan, "Shader precache: unexpected entry in {}", pairs_path);
+                throw std::runtime_error("unexpected entry");
+            }
+            FileEnvironment vs_env;
+            vs_env.Deserialize(file, end_pos);
+            FileEnvironment ps_env;
+            ps_env.Deserialize(file, end_pos);
+            std::array<u64, 6> unique_hashes{};
+            file.read(reinterpret_cast<char*>(unique_hashes.data()), sizeof(unique_hashes));
+            ++pairs_entries;
+
+            size_t pair_hash = static_cast<size_t>(unique_hashes[1]);
+            Common::HashCombine(pair_hash, unique_hashes[5]);
+            if (!seen_pairs.insert(pair_hash).second) {
+                continue;
+            }
+
+            GraphicsPipelineCacheKey key{};
+            key.unique_hashes = unique_hashes;
+            key.state.extended_dynamic_state.Assign(
+                dynamic_features.has_extended_dynamic_state ? 1 : 0);
+            key.state.extended_dynamic_state_2.Assign(
+                dynamic_features.has_extended_dynamic_state_2 ? 1 : 0);
+            key.state.extended_dynamic_state_2_logic_op.Assign(
+                dynamic_features.has_extended_dynamic_state_2_logic_op ? 1 : 0);
+            key.state.extended_dynamic_state_3_blend.Assign(
+                dynamic_features.has_extended_dynamic_state_3_blend ? 1 : 0);
+            key.state.extended_dynamic_state_3_enables.Assign(
+                dynamic_features.has_extended_dynamic_state_3_enables ? 1 : 0);
+            key.state.dynamic_vertex_input.Assign(
+                dynamic_features.has_dynamic_vertex_input ? 1 : 0);
+            key.state.color_write_enable_dynamic.Assign(
+                dynamic_features.has_color_write_enable ? 1 : 0);
+            key.state.topology.Assign(Maxwell::PrimitiveTopology::Triangles);
+            key.state.polygon_mode.Assign(
+                FixedPipelineState::PackPolygonMode(Maxwell::PolygonMode::Fill));
+            key.state.color_formats[0] = static_cast<u8>(Tegra::RenderTargetFormat::A8B8G8R8_UNORM);
+            key.state.ndc_minus_one_to_one.Assign(1);
+            key.state.alpha_test_func.Assign(
+                FixedPipelineState::PackComparisonOp(Maxwell::ComparisonOp::Always_GL));
+            if (dynamic_features.has_dynamic_vertex_input) {
+                u64 attr_types = 0;
+                for (size_t a = 0; a < 16; ++a) {
+                    attr_types |= (u64{1} << (a * 2));
+                }
+                key.state.attribute_types = attr_types;
+            }
+
+            if (!wait_for_slot()) {
+                break;
+            }
+            auto token = std::make_shared<InFlightToken>(inflight_ctx);
+            total_submitted.fetch_add(1, std::memory_order_relaxed);
+            const u64 cpu_bytes = TranslationBytes(vs_env.MemorySize() + ps_env.MemorySize());
+            pairs_scheduler.Submit(
+                {
+                    .priority = VideoCommon::ShaderJobPriority::Background,
+                    .cpu_bytes = cpu_bytes,
+                    .driver_bytes = DriverCompileBytes,
+                    .cpu = [this, key, vs_env = std::move(vs_env), ps_env = std::move(ps_env),
+                            &done, &total_built, token = std::move(token)](
+                               VideoCommon::ShaderJobContext& context) mutable
+                    -> VideoCommon::ShaderDriverStage {
+                        Common::UniqueFunction<bool> build;
+                        if (!context.StopRequested()) {
+                            try {
+                                static const GuessMissing guess{};
+                                vs_env.SetGuessMissing(&guess);
+                                ps_env.SetGuessMissing(&guess);
+                                ShaderPools pools;
+                                std::array<FileEnvironment, 2> envs{std::move(vs_env),
+                                                                    std::move(ps_env)};
+                                boost::container::static_vector<Shader::Environment*,
+                                                                Maxwell::MaxShaderProgram>
+                                    env_ptrs;
+                                for (auto& env : envs) {
+                                    env_ptrs.push_back(&env);
+                                }
+                                std::unique_ptr<GraphicsPipeline> pipeline;
+                                try {
+                                    pipeline = CreateGraphicsPipeline(
+                                        pools, key, MakeSpan(env_ptrs), nullptr, false, nullptr,
+                                        nullptr, true);
+                                } catch (const std::exception& e) {
+                                    LOG_DEBUG(Render_Vulkan, "Shader precache translate: {}",
+                                              e.what());
+                                    return {};
+                                } catch (...) {
+                                    LOG_DEBUG(Render_Vulkan,
+                                              "Shader precache translate: unknown error");
+                                    return {};
+                                }
+                                pools.ReleaseContents();
+                                if (pipeline) {
+                                    build = [pipeline = std::move(pipeline)]() mutable {
+                                        bool ok = false;
+                                        try {
+                                            if (pipeline) {
+                                                pipeline->Build();
+                                                ok = true;
+                                            }
+                                        } catch (const std::exception& e) {
+                                            LOG_DEBUG(Render_Vulkan, "Shader precache driver: {}",
+                                                      e.what());
+                                        } catch (...) {
+                                            LOG_DEBUG(Render_Vulkan,
+                                                      "Shader precache driver: unknown driver "
+                                                      "error");
+                                        }
+                                        pipeline.reset();
+                                        return ok;
+                                    };
+                                }
+                            } catch (const std::exception& e) {
+                                LOG_DEBUG(Render_Vulkan, "Shader precache graphics: {}", e.what());
+                            } catch (...) {
+                                LOG_DEBUG(Render_Vulkan, "Shader precache graphics: unknown error");
+                            }
+                        }
+                        if (!build) {
+                            done.fetch_add(1, std::memory_order_relaxed);
+                            return {};
+                        }
+                        return [&done, &total_built, build = std::move(build),
+                                token = std::move(token)]() mutable {
+                            try {
+                                if (build()) {
+                                    total_built.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            } catch (const std::exception& e) {
+                                LOG_DEBUG(Render_Vulkan, "Shader precache driver: {}", e.what());
+                            } catch (...) {
+                                LOG_DEBUG(Render_Vulkan,
+                                          "Shader precache driver: unknown driver error");
+                            }
+                            done.fetch_add(1, std::memory_order_relaxed);
+                        };
+                    },
+                },
+                &batch);
+            if (callback) {
+                callback(VideoCore::LoadCallbackStage::Warm, done.load(std::memory_order_relaxed),
+                         std::max(total_expected, total_submitted.load(std::memory_order_relaxed)));
+            }
+            ++read_since_checkpoint;
+            if (read_since_checkpoint >= checkpoint_interval) {
+                if (wait_until_drained()) {
+                    const auto pos = file.tellg();
+                    if (pos > 0 && static_cast<u64>(pos) <= file_size) {
+                        std::ofstream pfile(progress_tmp, std::ios::trunc);
+                        pfile << file_size << ' ' << ShaderWarm::WarmBuilderVersion << ' '
+                              << device.GetDriverVersion() << ' ' << device.GetDeviceID() << ' '
+                              << static_cast<u64>(pos) << ' '
+                              << done.load(std::memory_order_relaxed) << ' '
+                              << total_built.load(std::memory_order_relaxed) << '\n';
+                        pfile.flush();
+                        const bool ok = pfile.good();
+                        pfile.close();
+                        if (ok) {
+                            std::filesystem::rename(progress_tmp, progress_file, ec);
+                        }
+                    }
+                }
+                read_since_checkpoint = 0;
+                if (skipped || stop_loading.stop_requested()) {
+                    break;
+                }
+            }
+        }
+        pairs_pending = true;
+    } catch (const std::exception& e) {
+        LOG_WARNING(Render_Vulkan, "Shader precache: reading {} failed: {}", pairs_path, e.what());
+        pairs_entries = 0;
+    }
+
+    while (!batch.Idle()) {
+        if (stop_loading.stop_requested() || ShaderWarm::TakeSkipWarm()) {
+            pairs_scheduler.Cancel(batch);
+            skipped = true;
+            break;
+        }
+        if (callback) {
+            callback(VideoCore::LoadCallbackStage::Warm, done.load(std::memory_order_relaxed),
+                     std::max(total_expected, total_submitted.load(std::memory_order_relaxed)));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+    batch.Wait();
+    pairs_scheduler.Shutdown();
+
+    if (pairs_pending && !skipped && !stop_loading.stop_requested()) {
+        std::error_code ignored_ec;
+        std::filesystem::remove(progress_file, ignored_ec);
+        std::filesystem::remove(progress_tmp, ignored_ec);
+        if (const auto pairs_stamp_done = pairs_stamp(pairs_entries)) {
+            ShaderWarm::WriteWarmMarker(pairs_file, *pairs_stamp_done);
+        }
+        if (!is_menu_background && total_built.load(std::memory_order_relaxed) != 0) {
+            QueueVulkanPipelineCacheSave();
+        }
+    }
+
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    LOG_INFO(Render_Vulkan,
+             "{}: {}, {} built, {} failed, {:.1f} s",
+             is_menu_background ? "Menu shader pre-warm" : "Shader pairs precache",
+             stop_loading.stop_requested() ? "stopped" : (skipped ? "skipped" : "finished"),
+             total_built.load(std::memory_order_relaxed),
+             done.load(std::memory_order_relaxed) - total_built.load(std::memory_order_relaxed),
+             seconds);
+    if (is_menu_background && gpl_cache) {
+        gpl_cache->LogStats("after menu pre-warm");
+    }
+}
+
 
 void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
                                     const VideoCore::DiskResourceLoadCallback& callback) {
@@ -2246,17 +2664,29 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
                               (!current || !marker || !marker->Matches(*current));
 
     const std::filesystem::path pairs_file = ShaderWarm::PairsWarmPath(title_id);
-    const std::string pairs_path = Common::FS::PathToUTF8String(pairs_file);
+    const bool use_gpl = device.UseGraphicsPipelineLibrary();
+    const bool menu_prewarm = use_gpl && Settings::values.precache_in_menu.GetValue();
     const auto pairs_stamp = [&](u64 entries) {
         return ShaderWarm::CurrentWarmStamp(pairs_file, entries, device.GetDriverVersion(),
-                                            device.GetDeviceID(), CACHE_VERSION, WarmVariant(persisted));
+                                            device.GetDeviceID(), CACHE_VERSION,
+                                            WarmVariant(persisted, use_gpl));
     };
     const auto pairs_current = pairs_stamp(0);
     const auto pairs_marker = ShaderWarm::ReadWarmMarker(pairs_file);
     const bool need_pairs = std::filesystem::exists(pairs_file, ec) &&
                             (!pairs_current || !pairs_marker || !pairs_marker->Matches(*pairs_current));
+    const bool boot_pairs = need_pairs && !menu_prewarm;
 
-    if (!need_compute && !need_pairs) {
+    if (!need_compute && !boot_pairs) {
+        if (menu_prewarm && need_pairs && !stop_loading.stop_requested()) {
+            StopMenuPrewarm();
+            menu_prewarm_thread = std::jthread([this, title_id](std::stop_token st) {
+                StreamWarmPairs(title_id, st, true, {});
+            });
+            LOG_INFO(Render_Vulkan,
+                     "Menu shader pre-warm: scheduled background GPL B+C streaming during menu");
+            return;
+        }
         if (std::filesystem::exists(warm_file, ec) || std::filesystem::exists(pairs_file, ec)) {
             LOG_INFO(Render_Vulkan, "Shader precache: pipelines already done for this driver");
         } else {
@@ -2318,15 +2748,10 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     bool skipped = false;
     size_t file_entries = 0;
     bool compute_pending = false;
-    size_t pairs_entries = 0;
-    bool pairs_pending = false;
 
     u64 total_expected = 0;
     if (need_compute) {
         total_expected += ShaderWarm::ReadWarmCount(warm_file);
-    }
-    if (need_pairs) {
-        total_expected += ShaderWarm::ReadWarmCount(pairs_file);
     }
 
     LOG_INFO(Render_Vulkan,
@@ -2493,221 +2918,6 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
         }
     }
 
-    const std::filesystem::path progress_file = pairs_path + ".progress";
-    const std::filesystem::path progress_tmp = pairs_path + ".progress.tmp";
-
-    if (need_pairs && !skipped && !stop_loading.stop_requested()) {
-        try {
-            std::ifstream file(pairs_file, std::ios::binary);
-            file.exceptions(std::ifstream::failbit);
-            const u64 file_size = static_cast<u64>(std::filesystem::file_size(pairs_file));
-            const std::streampos end_pos = static_cast<std::streamoff>(file_size);
-            std::array<char, 8> magic;
-            u32 version{};
-            file.read(magic.data(), magic.size())
-                .read(reinterpret_cast<char*>(&version), sizeof(version));
-            constexpr std::array<char, 8> expected_magic{'y', 'u', 'z', 'u', 'c', 'a', 'c', 'h'};
-            const auto& compatible = VideoCommon::CompatibleVulkanPipelineCacheVersions;
-            if (magic != expected_magic ||
-                (version != CACHE_VERSION &&
-                 std::ranges::find(compatible, version) == compatible.end())) {
-                LOG_WARNING(Render_Vulkan,
-                            "Shader precache: {} is a version {} file, not {} or a compatible one",
-                            pairs_path, version, CACHE_VERSION);
-                throw std::runtime_error("wrong version");
-            }
-            std::unordered_set<u64> seen_pairs;
-            size_t read_since_checkpoint = 0;
-            if (std::filesystem::exists(progress_file, ec)) {
-                std::ifstream pfile(progress_file);
-                u64 p_size{};
-                u32 p_builder{};
-                u32 p_driver{};
-                u32 p_device{};
-                u64 p_tellg{};
-                size_t p_done{};
-                size_t p_built{};
-                if (pfile >> p_size >> p_builder >> p_driver >> p_device >> p_tellg >> p_done >> p_built) {
-                    if (p_size == file_size &&
-                        p_builder == ShaderWarm::WarmBuilderVersion &&
-                        p_driver == device.GetDriverVersion() &&
-                        p_device == device.GetDeviceID() &&
-                        p_tellg < file_size) {
-                        file.seekg(static_cast<std::streamoff>(p_tellg));
-                        done.store(p_done, std::memory_order_relaxed);
-                        total_built.store(p_built, std::memory_order_relaxed);
-                        total_submitted.store(p_done, std::memory_order_relaxed);
-                        pairs_entries = p_done;
-                        LOG_INFO(Render_Vulkan,
-                                 "Shader precache: resuming graphics pairs from checkpoint (offset {}, {} done)",
-                                 p_tellg, p_done);
-                    }
-                }
-            }
-            while (file.good()) {
-                const std::streampos raw_pos = file.tellg();
-                if (raw_pos < 0 || static_cast<u64>(raw_pos) >= file_size) {
-                    break;
-                }
-                u32 num_envs{};
-                file.read(reinterpret_cast<char*>(&num_envs), sizeof(num_envs));
-                if (num_envs != 2) {
-                    LOG_WARNING(Render_Vulkan, "Shader precache: unexpected entry in {}", pairs_path);
-                    throw std::runtime_error("unexpected entry");
-                }
-                FileEnvironment vs_env;
-                vs_env.Deserialize(file, end_pos);
-                FileEnvironment ps_env;
-                ps_env.Deserialize(file, end_pos);
-                std::array<u64, 6> unique_hashes{};
-                file.read(reinterpret_cast<char*>(unique_hashes.data()), sizeof(unique_hashes));
-                ++pairs_entries;
-
-                size_t pair_hash = static_cast<size_t>(unique_hashes[1]);
-                Common::HashCombine(pair_hash, unique_hashes[5]);
-                if (!seen_pairs.insert(pair_hash).second) {
-                    continue;
-                }
-
-                GraphicsPipelineCacheKey key{};
-                key.unique_hashes = unique_hashes;
-                key.state.extended_dynamic_state.Assign(dynamic_features.has_extended_dynamic_state ? 1 : 0);
-                key.state.extended_dynamic_state_2.Assign(dynamic_features.has_extended_dynamic_state_2 ? 1 : 0);
-                key.state.extended_dynamic_state_2_logic_op.Assign(dynamic_features.has_extended_dynamic_state_2_logic_op ? 1 : 0);
-                key.state.extended_dynamic_state_3_blend.Assign(dynamic_features.has_extended_dynamic_state_3_blend ? 1 : 0);
-                key.state.extended_dynamic_state_3_enables.Assign(dynamic_features.has_extended_dynamic_state_3_enables ? 1 : 0);
-                key.state.dynamic_vertex_input.Assign(dynamic_features.has_dynamic_vertex_input ? 1 : 0);
-                key.state.color_write_enable_dynamic.Assign(dynamic_features.has_color_write_enable ? 1 : 0);
-                key.state.topology.Assign(Maxwell::PrimitiveTopology::Triangles);
-                key.state.color_formats[0] = static_cast<u8>(Tegra::RenderTargetFormat::A8B8G8R8_UNORM);
-                key.state.ndc_minus_one_to_one.Assign(1);
-                key.state.alpha_test_func.Assign(
-                    FixedPipelineState::PackComparisonOp(Maxwell::ComparisonOp::Always_GL));
-                if (dynamic_features.has_dynamic_vertex_input) {
-                    u64 attr_types = 0;
-                    for (size_t a = 0; a < 16; ++a) {
-                        attr_types |= (u64{1} << (a * 2));
-                    }
-                    key.state.attribute_types = attr_types;
-                }
-
-                if (!wait_for_slot()) {
-                    break;
-                }
-                auto token = std::make_shared<InFlightToken>(inflight_ctx);
-                total_submitted.fetch_add(1, std::memory_order_relaxed);
-                const u64 cpu_bytes = TranslationBytes(vs_env.MemorySize() + ps_env.MemorySize());
-                boot_scheduler.Submit(
-                    {
-                        .priority = VideoCommon::ShaderJobPriority::Background,
-                        .cpu_bytes = cpu_bytes,
-                        .driver_bytes = DriverCompileBytes,
-                        .cpu = [this, key, vs_env = std::move(vs_env), ps_env = std::move(ps_env),
-                                &done, &total_built, token = std::move(token)](
-                                   VideoCommon::ShaderJobContext& context) mutable
-                        -> VideoCommon::ShaderDriverStage {
-                            Common::UniqueFunction<bool> build;
-                            if (!context.StopRequested()) {
-                                try {
-                                    static const GuessMissing guess{};
-                                    vs_env.SetGuessMissing(&guess);
-                                    ps_env.SetGuessMissing(&guess);
-                                    ShaderPools pools;
-                                    std::array<FileEnvironment, 2> envs{std::move(vs_env), std::move(ps_env)};
-                                    boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram> env_ptrs;
-                                    for (auto& env : envs) {
-                                        env_ptrs.push_back(&env);
-                                    }
-                                    std::unique_ptr<GraphicsPipeline> pipeline;
-                                    try {
-                                        pipeline = CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs), nullptr, false, nullptr, nullptr, true);
-                                    } catch (const std::exception& e) {
-                                        LOG_DEBUG(Render_Vulkan, "Shader precache translate: {}", e.what());
-                                        return {};
-                                    } catch (...) {
-                                        LOG_DEBUG(Render_Vulkan, "Shader precache translate: unknown error");
-                                        return {};
-                                    }
-                                    pools.ReleaseContents();
-                                    if (pipeline) {
-                                        build = [pipeline = std::move(pipeline)]() mutable {
-                                            bool ok = false;
-                                            try {
-                                                if (pipeline) {
-                                                    pipeline->Build();
-                                                    ok = true;
-                                                }
-                                            } catch (const std::exception& e) {
-                                                LOG_DEBUG(Render_Vulkan, "Shader precache driver: {}", e.what());
-                                            } catch (...) {
-                                                LOG_DEBUG(Render_Vulkan, "Shader precache driver: unknown driver error");
-                                            }
-                                            pipeline.reset();
-                                            return ok;
-                                        };
-                                    }
-                                } catch (const std::exception& e) {
-                                    LOG_DEBUG(Render_Vulkan, "Shader precache graphics: {}", e.what());
-                                } catch (...) {
-                                    LOG_DEBUG(Render_Vulkan, "Shader precache graphics: unknown error");
-                                }
-                            }
-                            if (!build) {
-                                done.fetch_add(1, std::memory_order_relaxed);
-                                return {};
-                            }
-                            return [&done, &total_built, build = std::move(build),
-                                    token = std::move(token)]() mutable {
-                                try {
-                                    if (build()) {
-                                        total_built.fetch_add(1, std::memory_order_relaxed);
-                                    }
-                                } catch (const std::exception& e) {
-                                    LOG_DEBUG(Render_Vulkan, "Shader precache driver: {}", e.what());
-                                } catch (...) {
-                                    LOG_DEBUG(Render_Vulkan, "Shader precache driver: unknown driver error");
-                                }
-                                done.fetch_add(1, std::memory_order_relaxed);
-                            };
-                        },
-                    },
-                    &batch);
-                if (callback) {
-                    callback(VideoCore::LoadCallbackStage::Warm, done.load(std::memory_order_relaxed),
-                             std::max(total_expected, total_submitted.load(std::memory_order_relaxed)));
-                }
-                ++read_since_checkpoint;
-                if (read_since_checkpoint >= 512) {
-                    if (wait_until_drained()) {
-                        const auto pos = file.tellg();
-                        if (pos > 0 && static_cast<u64>(pos) <= file_size) {
-                            std::ofstream pfile(progress_tmp, std::ios::trunc);
-                            pfile << file_size << ' ' << ShaderWarm::WarmBuilderVersion << ' '
-                                  << device.GetDriverVersion() << ' ' << device.GetDeviceID() << ' '
-                                  << static_cast<u64>(pos) << ' '
-                                  << done.load(std::memory_order_relaxed) << ' '
-                                  << total_built.load(std::memory_order_relaxed) << '\n';
-                            pfile.flush();
-                            const bool ok = pfile.good();
-                            pfile.close();
-                            if (ok) {
-                                std::filesystem::rename(progress_tmp, progress_file, ec);
-                            }
-                        }
-                    }
-                    read_since_checkpoint = 0;
-                    if (skipped || stop_loading.stop_requested()) {
-                        break;
-                    }
-                }
-            }
-            pairs_pending = true;
-        } catch (const std::exception& e) {
-            LOG_WARNING(Render_Vulkan, "Shader precache: reading {} failed: {}", pairs_path, e.what());
-            pairs_entries = 0;
-        }
-    }
-
     while (!batch.Idle()) {
         if (stop_loading.stop_requested() || ShaderWarm::TakeSkipWarm()) {
             boot_scheduler.Cancel(batch);
@@ -2728,20 +2938,12 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
             ShaderWarm::WriteWarmMarker(warm_file, *stamp_done);
         }
     }
-    if (pairs_pending && !skipped && !stop_loading.stop_requested()) {
-        std::error_code ignored_ec;
-        std::filesystem::remove(progress_file, ignored_ec);
-        std::filesystem::remove(progress_tmp, ignored_ec);
-        if (const auto pairs_stamp_done = pairs_stamp(pairs_entries)) {
-            ShaderWarm::WriteWarmMarker(pairs_file, *pairs_stamp_done);
-        }
-    }
     if (!stop_loading.stop_requested() && total_built.load(std::memory_order_relaxed) != 0) {
         QueueVulkanPipelineCacheSave();
     }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-    LOG_INFO(Render_Vulkan, "Shader precache: {}, {} built, {} failed, {} not reached, {:.1f} s",
+    LOG_INFO(Render_Vulkan, "Shader precache (compute): {}, {} built, {} failed, {} not reached, {:.1f} s",
              stop_loading.stop_requested() ? "stopped" : (skipped ? "skipped" : "finished"),
              total_built.load(std::memory_order_relaxed),
              done.load(std::memory_order_relaxed) - total_built.load(std::memory_order_relaxed),
@@ -2750,6 +2952,19 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
              seconds);
     VideoCommon::StutterTrace::BootMarker(
         "precache_end", fmt::format("built={} seconds={:.3f}", total_built.load(std::memory_order_relaxed), seconds));
+
+    if (!skipped && !stop_loading.stop_requested()) {
+        if (boot_pairs) {
+            StreamWarmPairs(title_id, stop_loading, false, callback);
+        } else if (menu_prewarm && need_pairs) {
+            StopMenuPrewarm();
+            menu_prewarm_thread = std::jthread([this, title_id](std::stop_token st) {
+                StreamWarmPairs(title_id, st, true, {});
+            });
+            LOG_INFO(Render_Vulkan,
+                     "Menu shader pre-warm: scheduled background GPL B+C streaming during menu");
+        }
+    }
 }
 
 
@@ -3313,7 +3528,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::RebuildGraphicsPipeline(KeptGra
         &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
         BuildQueue(true, bytes), nullptr, render_pass_cache, graphics_key,
         std::array<std::vector<u32>, Maxwell::MaxShaderStage>{}, infos, std::move(emit),
-        std::move(kept.mesh_emulation));
+        std::move(kept.mesh_emulation), gpl_cache.get(), false);
     pipeline->SetMappedPointers(std::move(kept.mapped_pointers));
     return pipeline;
 }
@@ -3848,7 +4063,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
         BuildQueue(build_in_parallel, defer_emission ? deferred_ir_bytes : 0), statistics,
         render_pass_cache, key, std::move(stage_spirv), infos, std::move(emit_stages),
-        std::move(mesh_emulation));
+        std::move(mesh_emulation), gpl_cache.get(),
+        is_precache && device.UseGraphicsPipelineLibrary());
     pipeline->SetMappedPointers(std::move(mapped_pointers));
     return pipeline;
 

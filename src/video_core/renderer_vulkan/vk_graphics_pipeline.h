@@ -73,6 +73,7 @@ struct hash<Vulkan::GraphicsPipelineCacheKey> {
 namespace Vulkan {
 
 class Device;
+class GplCache;
 class PipelineBinaries;
 class PipelineStatistics;
 class RenderPassCache;
@@ -144,7 +145,8 @@ public:
         const GraphicsPipelineCacheKey& key, std::array<std::vector<u32>, NUM_STAGES> stages,
         const std::array<const Shader::Info*, NUM_STAGES>& infos,
         std::function<std::array<std::vector<u32>, NUM_STAGES>()> emit_stages = {},
-        std::optional<MeshEmulationSetup> mesh_emulation = std::nullopt);
+        std::optional<MeshEmulationSetup> mesh_emulation = std::nullopt,
+        GplCache* gpl_cache = nullptr, bool build_gpl_library_only = false);
 
     static std::chrono::nanoseconds TakeHoldTime() noexcept;
     /// Draws resolved from the texture memo and in full since the last call.
@@ -478,7 +480,7 @@ private:
 
     void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data);
 
-    void MakePipeline(VkRenderPass render_pass);
+    void MakePipeline(VkRenderPass render_pass, u64 vs_spirv_hash = 0, u64 ps_spirv_hash = 0);
 
     void Validate();
 
@@ -570,6 +572,8 @@ private:
     VkPipelineLayout pipeline_layout{}; ///< Owned by the PipelineLayoutCache
     vk::DescriptorUpdateTemplate descriptor_update_template;
     vk::Pipeline pipeline;
+    GplCache* const gpl_cache;
+    const bool build_gpl_library_only;
 
     DescriptorBufferLayout descriptor_buffer_layout;
     std::vector<DescriptorUpdateEntry> last_descriptor_payload;

@@ -403,6 +403,13 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Uses VK_KHR_dynamic_rendering instead of legacy VkRenderPass objects for draw calls, "
               "decoupling graphics pipelines from pre-baked render passes. Falls back automatically "
               "when unsupported by the GPU driver."));
+    INSERT(Settings, use_graphics_pipeline_library, tr("Use Vulkan Graphics Pipeline Library (GPL)"),
+           tr("Pre-warms decoupled shader stages using VK_EXT_graphics_pipeline_library and "
+              "fast-links pipelines on draw calls to eliminate frame stutters. Requires Dynamic "
+              "Rendering and driver support."));
+    INSERT(Settings, precache_in_menu, tr("Background Shader Pre-Warm in Menu"),
+           tr("Streams shader pre-warm libraries lightly in the background after entering the menu "
+              "instead of blocking boot, using Graphics Pipeline Library fast-linking."));
 
     INSERT(Settings, use_vulkan_driver_pipeline_cache, tr("Use Vulkan pipeline cache"),
            tr("Enables GPU vendor-specific pipeline cache.\nThis option can improve shader loading "

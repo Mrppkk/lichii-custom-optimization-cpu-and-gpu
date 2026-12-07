@@ -21,11 +21,13 @@
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 
 #include "common/bit_field.h"
+#include "common/cityhash.h"
 #include "common/zstd_compression.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
+#include "video_core/renderer_vulkan/vk_gpl_cache.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binaries.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
@@ -392,11 +394,13 @@ GraphicsPipeline::GraphicsPipeline(
     const GraphicsPipelineCacheKey& key_, std::array<std::vector<u32>, NUM_STAGES> stages,
     const std::array<const Shader::Info*, NUM_STAGES>& infos,
     std::function<std::array<std::vector<u32>, NUM_STAGES>()> emit_stages,
-    std::optional<MeshEmulationSetup> mesh_emulation_)
+    std::optional<MeshEmulationSetup> mesh_emulation_,
+    GplCache* gpl_cache_, bool build_gpl_library_only_)
     : key{key_}, device{device_}, texture_cache{texture_cache_}, buffer_cache{buffer_cache_},
       pipeline_cache(pipeline_cache_), binaries{binaries_}, scheduler{scheduler_},
       guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, spirv{std::move(stages)},
+      pipeline{}, gpl_cache{gpl_cache_}, build_gpl_library_only{build_gpl_library_only_},
       worker_only_build{build_queue.jobs && static_cast<bool>(emit_stages)},
       mesh_emulation{std::move(mesh_emulation_)} {
     if (shader_notify) {
@@ -668,19 +672,23 @@ GraphicsPipeline::GraphicsPipeline(
             if (emit_stages) {
                 spirv = emit_stages();
             }
+            std::array<u64, NUM_STAGES> spirv_hashes{};
             for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
                 if (spirv[stage].empty()) {
                     continue;
                 }
+                spirv_hashes[stage] = Common::CityHash64(
+                    reinterpret_cast<const char*>(spirv[stage].data()),
+                    spirv[stage].size() * sizeof(u32));
                 spv_modules[stage] =
                     BuildGuestShader(device, spirv[stage], key.unique_hashes[stage + 1]);
             }
             const VkRenderPass render_pass{
-                device.UseDynamicRendering()
+                (device.UseDynamicRendering() || build_gpl_library_only)
                     ? VK_NULL_HANDLE
                     : render_pass_cache.Get(MakeRenderPassKey(key.state, device))};
             Validate();
-            MakePipeline(render_pass);
+            MakePipeline(render_pass, spirv_hashes[0], spirv_hashes[4]);
         } catch (const Shader::Exception& exception) {
             LOG_ERROR(Render_Vulkan, "Graphics pipeline {:016x}: {}", key.Hash(), exception.what());
             throw;
@@ -694,7 +702,7 @@ GraphicsPipeline::GraphicsPipeline(
             ReportPipelineBuildFailure(exception.GetResult());
             throw;
         }
-        if (pipeline_statistics) {
+        if (pipeline_statistics && pipeline) {
             pipeline_statistics->Collect(device, *pipeline);
         }
         // Nothing reads the shader modules once the pipeline exists, and the driver keeps a copy
@@ -704,10 +712,12 @@ GraphicsPipeline::GraphicsPipeline(
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             spv_modules[stage].reset();
             if (!spirv[stage].empty()) {
-                kept_spirv[stage] = Common::Compression::CompressDataZSTD(
-                    reinterpret_cast<const u8*>(spirv[stage].data()),
-                    spirv[stage].size() * sizeof(u32), 1);
-                kept_spirv[stage].shrink_to_fit();
+                if (!build_gpl_library_only) {
+                    kept_spirv[stage] = Common::Compression::CompressDataZSTD(
+                        reinterpret_cast<const u8*>(spirv[stage].data()),
+                        spirv[stage].size() * sizeof(u32), 1);
+                    kept_spirv[stage].shrink_to_fit();
+                }
                 spirv[stage] = std::vector<u32>{};
             }
         }
@@ -2050,7 +2060,8 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
 
 /// Creates the Vulkan pipeline for `render_pass`. A mesh pipeline without VK_EXT_mesh_shader is
 /// built from the mesh emulation's vertex shader as a point, line or triangle list.
-void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, u64 vs_spirv_hash,
+                                    u64 ps_spirv_hash) {
     if (IsMeshPipeline() && !device.IsExtMeshShaderSupported() && !mesh_emulation) {
         return;
     }
@@ -2596,6 +2607,292 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         .depthAttachmentFormat = dynamic_depth_format,
         .stencilAttachmentFormat = dynamic_stencil_format,
     };
+
+    const bool can_use_gpl =
+        gpl_cache != nullptr && device.UseGraphicsPipelineLibrary() && use_dynamic_rendering &&
+        !is_mesh && !mesh_emulation && spv_modules[0] && spv_modules[4] && !spv_modules[1] &&
+        !spv_modules[2] && !spv_modules[3] && !key.state.xfb_enabled && vs_spirv_hash != 0 &&
+        ps_spirv_hash != 0 && (flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) == 0;
+    if (can_use_gpl) {
+        try {
+            const VkPipelineCreateFlags lib_flags =
+                uses_descriptor_buffer ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0U;
+
+            std::vector<VkDynamicState> part_a_dynamic_states;
+            std::vector<VkDynamicState> part_bc_dynamic_states;
+            std::vector<VkDynamicState> part_d_dynamic_states;
+            for (const VkDynamicState state : dynamic_states) {
+                switch (state) {
+                case VK_DYNAMIC_STATE_VERTEX_INPUT_EXT:
+                case VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT:
+                case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT:
+                case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT:
+                    part_a_dynamic_states.push_back(state);
+                    break;
+                case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
+                case VK_DYNAMIC_STATE_LOGIC_OP_EXT:
+                case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT:
+                case VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT:
+                case VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT:
+                    part_d_dynamic_states.push_back(state);
+                    break;
+                default:
+                    part_bc_dynamic_states.push_back(state);
+                    break;
+                }
+            }
+
+            const bool dynamic_depth_clamp =
+                key.state.extended_dynamic_state_3_enables &&
+                device.SupportsDynamicState3DepthClampEnable();
+            const bool dynamic_line_mode =
+                key.state.extended_dynamic_state_3_enables &&
+                device.SupportsDynamicState3LineRasterizationMode();
+            const bool dynamic_line_stipple =
+                key.state.extended_dynamic_state_3_enables &&
+                device.SupportsDynamicState3LineStippleEnable();
+            const bool dynamic_conservative =
+                key.state.extended_dynamic_state_3_enables &&
+                device.SupportsDynamicState3ConservativeRasterizationMode();
+            const bool dynamic_alpha_to_cov =
+                key.state.extended_dynamic_state_3_enables &&
+                device.SupportsDynamicState3AlphaToCoverageEnable();
+            const bool dynamic_alpha_to_one =
+                key.state.extended_dynamic_state_3_enables &&
+                device.SupportsDynamicState3AlphaToOneEnable();
+
+            struct BcVariantState {
+                VkPipelineCreateFlags lib_flags{};
+                VkBool32 negative_one_to_one{};
+                VkBool32 depth_clamp_enable{};
+                VkPolygonMode polygon_mode{};
+                u8 is_line{};
+                VkLineRasterizationModeEXT line_raster_mode{};
+                VkBool32 stippled_line_enable{};
+                u32 line_stipple_factor{};
+                u16 line_stipple_pattern{};
+                VkConservativeRasterizationModeEXT conservative_mode{};
+                VkProvokingVertexModeEXT provoking_vertex_mode{};
+                VkSampleCountFlagBits rasterization_samples{};
+                VkBool32 sample_shading_enable{};
+                f32 min_sample_shading{};
+                VkBool32 alpha_to_coverage_enable{};
+                VkBool32 alpha_to_one_enable{};
+                u8 eds1{};
+                VkBool32 depth_test_enable{};
+                VkBool32 depth_write_enable{};
+                VkCompareOp depth_compare_op{};
+                VkBool32 depth_bounds_test_enable{};
+                VkBool32 stencil_test_enable{};
+                VkStencilOpState front{};
+                VkStencilOpState back{};
+                std::array<VkViewportSwizzleNV, Maxwell::NumViewports> swizzles{};
+            } variant{};
+            std::memset(&variant, 0, sizeof(variant));
+            variant.lib_flags = lib_flags;
+            variant.negative_one_to_one =
+                device.IsExtDepthClipControlSupported() ? ndc_info.negativeOneToOne : VK_FALSE;
+            variant.depth_clamp_enable =
+                dynamic_depth_clamp ? VK_TRUE : rasterization_ci.depthClampEnable;
+            variant.polygon_mode = rasterization_ci.polygonMode;
+            variant.is_line =
+                (IsLine(input_assembly_topology) && device.IsExtLineRasterizationSupported()) ? 1
+                                                                                              : 0;
+            if (variant.is_line != 0) {
+                variant.line_raster_mode =
+                    dynamic_line_mode ? VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT
+                                      : line_state.lineRasterizationMode;
+                variant.stippled_line_enable =
+                    dynamic_line_stipple ? VK_FALSE : line_state.stippledLineEnable;
+                variant.line_stipple_factor = line_state.lineStippleFactor;
+                variant.line_stipple_pattern = line_state.lineStipplePattern;
+            }
+            if (device.IsExtConservativeRasterizationSupported()) {
+                variant.conservative_mode =
+                    dynamic_conservative ? VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT
+                                         : conservative_raster.conservativeRasterizationMode;
+            }
+            if (device.IsExtProvokingVertexSupported()) {
+                variant.provoking_vertex_mode = provoking_vertex_mode;
+            }
+            variant.rasterization_samples = multisample_ci.rasterizationSamples;
+            variant.sample_shading_enable = multisample_ci.sampleShadingEnable;
+            variant.min_sample_shading = multisample_ci.minSampleShading;
+            variant.alpha_to_coverage_enable =
+                dynamic_alpha_to_cov ? VK_FALSE : multisample_ci.alphaToCoverageEnable;
+            variant.alpha_to_one_enable =
+                dynamic_alpha_to_one ? VK_FALSE : multisample_ci.alphaToOneEnable;
+            variant.eds1 = key.state.extended_dynamic_state ? 1 : 0;
+            if (variant.eds1 == 0) {
+                variant.depth_test_enable = depth_stencil_ci.depthTestEnable;
+                variant.depth_write_enable = depth_stencil_ci.depthWriteEnable;
+                variant.depth_compare_op = depth_stencil_ci.depthCompareOp;
+                variant.depth_bounds_test_enable = depth_stencil_ci.depthBoundsTestEnable;
+                variant.stencil_test_enable = depth_stencil_ci.stencilTestEnable;
+                variant.front = depth_stencil_ci.front;
+                variant.back = depth_stencil_ci.back;
+            }
+            if (device.IsNvViewportSwizzleSupported()) {
+                variant.swizzles = swizzles;
+            }
+            u64 variant_hash = Common::CityHash64(reinterpret_cast<const char*>(&variant),
+                                                  sizeof(variant));
+            if (!part_bc_dynamic_states.empty()) {
+                const u64 dyn_hash = Common::CityHash64(
+                    reinterpret_cast<const char*>(part_bc_dynamic_states.data()),
+                    part_bc_dynamic_states.size() * sizeof(VkDynamicState));
+                variant_hash ^= dyn_hash + 0x9e3779b97f4a7c15ULL + (variant_hash << 6) +
+                                (variant_hash >> 2);
+            }
+
+            const GplPartBCKey bc_key{
+                .vs_hash = key.unique_hashes[1],
+                .ps_hash = key.unique_hashes[5],
+                .vs_spirv_hash = vs_spirv_hash,
+                .ps_spirv_hash = ps_spirv_hash,
+                .state_variant_hash = variant_hash,
+                .pipeline_layout = reinterpret_cast<uintptr_t>(pipeline_layout),
+            };
+
+            std::shared_ptr<const GplLibraryHandle> lib_bc = gpl_cache->FindPartBC(bc_key);
+            const bool hit_from_cache = lib_bc != nullptr;
+            if (!lib_bc) {
+                const VkGraphicsPipelineLibraryCreateInfoEXT bc_gpl_ci{
+                    .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+                    .pNext = nullptr,
+                    .flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+                             VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
+                };
+                const VkPipelineDynamicStateCreateInfo bc_dynamic_ci{
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .dynamicStateCount = static_cast<u32>(part_bc_dynamic_states.size()),
+                    .pDynamicStates = part_bc_dynamic_states.data(),
+                };
+                const VkGraphicsPipelineCreateInfo bc_pipeline_ci{
+                    .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                    .pNext = &bc_gpl_ci,
+                    .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | lib_flags,
+                    .stageCount = static_cast<u32>(shader_stages.size()),
+                    .pStages = shader_stages.data(),
+                    .pVertexInputState = nullptr,
+                    .pInputAssemblyState = nullptr,
+                    .pTessellationState = nullptr,
+                    .pViewportState = &viewport_ci,
+                    .pRasterizationState = &rasterization_ci,
+                    .pMultisampleState = &multisample_ci,
+                    .pDepthStencilState = &depth_stencil_ci,
+                    .pColorBlendState = nullptr,
+                    .pDynamicState =
+                        part_bc_dynamic_states.empty() ? nullptr : &bc_dynamic_ci,
+                    .layout = pipeline_layout,
+                    .renderPass = VK_NULL_HANDLE,
+                    .subpass = 0,
+                    .basePipelineHandle = nullptr,
+                    .basePipelineIndex = 0,
+                };
+                vk::Pipeline built_bc = device.GetLogical().CreateGraphicsPipeline(
+                    bc_pipeline_ci, *pipeline_cache);
+                lib_bc = gpl_cache->StorePartBC(bc_key, std::move(built_bc));
+            }
+            if (build_gpl_library_only) {
+                return;
+            }
+            if (lib_bc) {
+                GplPartAKey part_a_key{
+                    .pipeline_flags = lib_flags,
+                    .topology = input_assembly_ci.topology,
+                    .primitive_restart = input_assembly_ci.primitiveRestartEnable,
+                    .vertex_bindings = {vertex_bindings.begin(), vertex_bindings.end()},
+                    .vertex_binding_divisors =
+                        {vertex_binding_divisors.begin(), vertex_binding_divisors.end()},
+                    .vertex_attributes = {vertex_attributes.begin(), vertex_attributes.end()},
+                    .dynamic_states = std::move(part_a_dynamic_states),
+                };
+                GplPartDKey part_d_key{
+                    .pipeline_flags = lib_flags,
+                    .color_formats = dynamic_color_formats,
+                    .color_attachment_count = dynamic_color_count,
+                    .depth_format = dynamic_depth_format,
+                    .stencil_format = dynamic_stencil_format,
+                    .rasterization_samples = multisample_ci.rasterizationSamples,
+                    .sample_shading_enable = multisample_ci.sampleShadingEnable,
+                    .min_sample_shading = multisample_ci.minSampleShading,
+                    .alpha_to_coverage = multisample_ci.alphaToCoverageEnable,
+                    .alpha_to_one = multisample_ci.alphaToOneEnable,
+                    .logic_op_enable = color_blend_ci.logicOpEnable,
+                    .logic_op = color_blend_ci.logicOp,
+                    .attachments = {cb_attachments.begin(), cb_attachments.end()},
+                    .dynamic_states = std::move(part_d_dynamic_states),
+                };
+
+                auto lib_a = gpl_cache->GetOrCreatePartA(part_a_key, pipeline_cache);
+                auto lib_d = gpl_cache->GetOrCreatePartD(part_d_key, pipeline_cache);
+
+                const auto link_begin = std::chrono::steady_clock::now();
+                const std::array<VkPipeline, 3> libs{
+                    lib_a->Handle(),
+                    lib_bc->Handle(),
+                    lib_d->Handle(),
+                };
+                const VkPipelineLibraryCreateInfoKHR library_ci{
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+                    .pNext = nullptr,
+                    .libraryCount = static_cast<u32>(libs.size()),
+                    .pLibraries = libs.data(),
+                };
+                const VkGraphicsPipelineCreateInfo link_ci{
+                    .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                    .pNext = &library_ci,
+                    .flags = lib_flags,
+                    .stageCount = 0,
+                    .pStages = nullptr,
+                    .pVertexInputState = nullptr,
+                    .pInputAssemblyState = nullptr,
+                    .pTessellationState = nullptr,
+                    .pViewportState = nullptr,
+                    .pRasterizationState = nullptr,
+                    .pMultisampleState = nullptr,
+                    .pDepthStencilState = nullptr,
+                    .pColorBlendState = nullptr,
+                    .pDynamicState = nullptr,
+                    .layout = VK_NULL_HANDLE,
+                    .renderPass = VK_NULL_HANDLE,
+                    .subpass = 0,
+                    .basePipelineHandle = nullptr,
+                    .basePipelineIndex = 0,
+                };
+                pipeline = device.GetLogical().CreateGraphicsPipeline(link_ci, *pipeline_cache);
+                const double link_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - link_begin)
+                        .count();
+                gpl_cache->RecordFastLink(hit_from_cache, link_ms);
+                return;
+            }
+        } catch (const std::exception& e) {
+            if (build_gpl_library_only) {
+                LOG_DEBUG(Render_Vulkan, "GPL B+C library build {:016x} failed: {}", key.Hash(),
+                          e.what());
+                return;
+            }
+            gpl_cache->RecordFallback();
+            static std::atomic<u32> fallback_logs{0};
+            if (fallback_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                LOG_WARNING(Render_Vulkan,
+                            "GPL fast-link {:016x} fell back to monolithic build: {}",
+                            key.Hash(), e.what());
+            }
+        }
+    }
+    if (build_gpl_library_only) {
+        return;
+    }
 
     const bool unoptimized = (flags & VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT) != 0;
     const auto trace_begin = std::chrono::steady_clock::now();

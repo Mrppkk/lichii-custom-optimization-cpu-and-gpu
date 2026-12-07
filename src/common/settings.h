@@ -856,6 +856,12 @@ struct Values {
     SwitchableSetting<bool> use_dynamic_rendering{linkage, true, "use_dynamic_rendering",
                                                   Category::RendererHacks};
 
+    SwitchableSetting<bool> use_graphics_pipeline_library{
+        linkage, true, "use_graphics_pipeline_library", Category::RendererHacks};
+
+    SwitchableSetting<bool> precache_in_menu{linkage, true, "precache_in_menu",
+                                             Category::RendererHacks};
+
     SwitchableSetting<ExtendedDynamicState> dyna_state{linkage,
 #if defined(__ANDROID__)
                                            ExtendedDynamicState::Disabled,

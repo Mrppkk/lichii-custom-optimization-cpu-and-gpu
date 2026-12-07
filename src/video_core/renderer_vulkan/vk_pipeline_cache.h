@@ -18,7 +18,9 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include "common/container/unordered_map.h"
 #include <vector>
@@ -39,6 +41,7 @@
 #include "video_core/renderer_vulkan/mesh_vertex_input.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "video_core/renderer_vulkan/vk_gpl_cache.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_prebuild.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
@@ -288,6 +291,13 @@ private:
     /// Cancels the v2 prebuild and waits for its running stages
     void StopBackgroundJobs();
 
+    /// Streams graphics shader pairs into GPL B+C libraries or boot pipelines.
+    void StreamWarmPairs(u64 title_id, std::stop_token stop_loading, bool is_menu_background,
+                         const VideoCore::DiskResourceLoadCallback& callback);
+
+    /// Stops background menu pre-warming if running.
+    void StopMenuPrewarm();
+
     /// Returns true when the file was written and replaced the previous one.
     bool SerializeVulkanPipelineCache(const std::filesystem::path& filename,
                                       const vk::PipelineCache& pipeline_cache, u32 cache_version);
@@ -417,6 +427,8 @@ private:
     std::stop_source serialization_stop;
     Common::ThreadWorker serialization_thread;
     DynamicFeatures dynamic_features;
+    std::unique_ptr<GplCache> gpl_cache;
+    std::jthread menu_prewarm_thread;
 };
 
 } // namespace Vulkan
