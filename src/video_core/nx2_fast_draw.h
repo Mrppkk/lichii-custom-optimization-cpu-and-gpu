@@ -74,6 +74,12 @@ inline std::atomic<bool> g_dynamic_vertex_input{};
 /// and the vertex buffer binds record them for every draw. Set with g_dynamic_vertex_input.
 inline std::atomic<bool> g_dynamic_vertex_streams{};
 
+/// Whether extended dynamic state (EDS1) is active on the Vulkan device.
+inline std::atomic<bool> g_extended_dynamic_state{};
+
+/// Whether dynamic state 3 depth clamp enable is active on the Vulkan device.
+inline std::atomic<bool> g_dynamic_depth_clamp{};
+
 /// Any thread: whether fast draws run (always, unless a test turned them off). The rasterizer
 /// latches it per draw (on the thread that draws) and starts with a full resolve when it turns on.
 [[nodiscard]] inline bool Enabled() {

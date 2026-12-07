@@ -730,6 +730,7 @@ private:
     u32 rt_active_mask = 0;
     std::array<ImageId, 8> rt_image_id{};
     ImageId rt_depth_image_id{};
+    bool rt_views_prepared = false;
     u64 texture_bindings_serial = 0;
     Churn churn;
     u64 last_feedback_loop_serial = 0;

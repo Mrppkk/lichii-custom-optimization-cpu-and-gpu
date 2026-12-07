@@ -3206,7 +3206,7 @@ void BufferCache<P>::UpdateIndexBuffer() {
 template <class P>
 void BufferCache<P>::UpdateVertexBuffers() {
     auto& flags = maxwell3d->dirty.flags;
-    if (!maxwell3d->dirty.flags[Dirty::VertexBuffers]) {
+    if (!flags[Dirty::VertexBuffers] && !flags[Dirty::VertexStreamStrides]) {
         return;
     }
     flags[Dirty::VertexBuffers] = false;

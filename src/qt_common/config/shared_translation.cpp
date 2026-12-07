@@ -399,6 +399,14 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "Can hurt performance on CPUs with few cores. Skipped on CPUs with fewer than 6 "
               "physical performance cores.\n"
               "Windows and Linux only. Takes effect when a game starts."));
+    INSERT(Settings, fast_state_filtering, tr("Fast GPU state filtering"),
+           tr("Skips redundant constant buffer binds and filters store-only index buffer writes "
+              "into state blocks on the GPU front thread."));
+    INSERT(Settings, fast_draw_dynamic_params, tr("Fast draw dynamic parameters"),
+           tr("Keeps fast draw chains active across pure Vulkan dynamic state register writes."));
+    INSERT(Settings, fast_rt_same_pass, tr("Fast render target reuse in same pass"),
+           tr("Skips redundant render target image view preparation for consecutive draws within "
+              "the same render pass."));
     INSERT(Settings, use_dynamic_rendering, tr("Use Vulkan Dynamic Rendering"),
            tr("Uses VK_KHR_dynamic_rendering instead of legacy VkRenderPass objects for draw calls, "
               "decoupling graphics pipelines from pre-baked render passes. Falls back automatically "

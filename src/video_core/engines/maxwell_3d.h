@@ -3307,6 +3307,8 @@ public:
     static bool IsFastDrawVertexBuffer(u32 method);
     /// A vertex attribute format, when vertex input is dynamic state.
     static bool IsFastDrawVertexFormat(u32 method);
+    /// Pure Vulkan dynamic state registers that do not affect FixedPipelineState.
+    static bool IsFastDrawDynamicState(u32 method);
     /// Counter resets and the render enable mode: query state every draw applies itself.
     static bool IsFastDrawQueryMethod(u32 method);
     void NoteFastDrawConstantData(GPUVAddr begin, GPUVAddr end);

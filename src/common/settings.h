@@ -853,6 +853,15 @@ struct Values {
     SwitchableSetting<bool> pin_gpu_threads{linkage, true, "pin_gpu_threads",
                                             Category::RendererHacks};
 
+    SwitchableSetting<bool> fast_state_filtering{linkage, true, "fast_state_filtering",
+                                                 Category::RendererHacks};
+
+    SwitchableSetting<bool> fast_draw_dynamic_params{linkage, true, "fast_draw_dynamic_params",
+                                                     Category::RendererHacks};
+
+    SwitchableSetting<bool> fast_rt_same_pass{linkage, true, "fast_rt_same_pass",
+                                              Category::RendererHacks};
+
     SwitchableSetting<bool> use_dynamic_rendering{linkage, true, "use_dynamic_rendering",
                                                   Category::RendererHacks};
 

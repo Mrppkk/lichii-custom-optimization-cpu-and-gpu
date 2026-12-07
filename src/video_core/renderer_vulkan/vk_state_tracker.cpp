@@ -46,6 +46,7 @@ Maxwell3D::DirtyState::Flags MakeInvalidationFlags() {
         StencilTestEnable,
         RasterizerDiscardEnable,
         VertexBuffers,
+        VertexStreamStrides,
         VertexInput,
         StateEnable,
         PrimitiveRestartEnable,
