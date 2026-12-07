@@ -4,7 +4,7 @@
 #include <cstring>
 
 #include "common/cityhash.h"
-#include "common/logging/log.h"
+#include "common/logging.h"
 #include "video_core/renderer_vulkan/vk_gpl_cache.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 
