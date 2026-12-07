@@ -300,6 +300,10 @@ public:
         return master_semaphore->CurrentTick();
     }
 
+    [[nodiscard]] bool ConsumeUploadPreBarrier() noexcept {
+        return std::exchange(upload_pre_barrier_emitted, true);
+    }
+
     /// Changes whenever recorded command buffer state may have been reset (InvalidateState, the
     /// end of a render pass), so a binding recorded at the same epoch is still bound.
     [[nodiscard]] u64 RecordingEpoch() const noexcept {
@@ -565,6 +569,7 @@ private:
 
     std::unique_ptr<UploadBatch> upload_batch;
     bool uploads_pending{};
+    bool upload_pre_barrier_emitted{};
     /// Records pending uploads before another command, worker handoff, or submission tick.
     void FlushUploads();
 

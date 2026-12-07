@@ -488,6 +488,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, enable_buffer_history, tr("Enable buffer history"),
            tr("Enables access to previous buffer states.\nThis option may improve rendering "
               "quality and performance consistency in some games."));
+    INSERT(Settings, fast_buffer_cache_ops, tr("Optimize Buffer Cache & Upload Reordering"),
+           tr("Resets per-buffer usage tracking across submissions, avoids redundant buffer "
+              "sync scans on unmodified storage buffers, and streams small uniforms with "
+              "reduced memory copies."));
     INSERT(Settings, render_thread, tr("Render thread (experimental)"),
            tr("The GPU render thread records Vulkan commands off the GPU back thread, so the two "
               "run side by side on Switch 2 games. Experimental and off by default.\nTakes effect "

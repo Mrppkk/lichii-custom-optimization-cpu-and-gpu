@@ -37,7 +37,7 @@ public:
 
     void OutsideRenderPass(std::source_location location = std::source_location::current());
     void Copy(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies, CopyMode mode,
-              bool barrier);
+              bool barrier, bool pre_barrier = false);
     void CopyBarrier(Barrier barrier);
     void Clear(VkBuffer buffer, u32 offset, size_t size, u32 value);
     /// Zeroes [offset, +size) and makes it visible to dst_access.
@@ -158,6 +158,7 @@ private:
         VkBuffer dst;
         CopyMode mode;
         bool barrier;
+        bool pre_barrier;
     };
     struct BarrierBody {
         Barrier barrier;

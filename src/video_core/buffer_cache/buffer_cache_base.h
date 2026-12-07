@@ -809,6 +809,10 @@ private:
     /// SynchronizeBuffer for vertex buffer slots 0-31 and the index buffer (slot 32).
     void SynchronizeGeometryBuffer(u32 slot, BufferId buffer_id, DAddr device_addr, u32 size);
 
+    bool SynchronizeStorageOrUniformBuffer(
+        u32 sync_slot, BufferId buffer_id, DAddr device_addr, u32 size,
+        Tegra::Nx2ListIndirect::OwedReader reader = Tegra::Nx2ListIndirect::OwedReader::Other);
+
     void UploadMemory(Buffer& buffer, u64 total_size_bytes, u64 largest_copy,
                       std::span<BufferCopy> copies);
 
@@ -926,6 +930,9 @@ private:
         u64 deletions{};
     };
     std::array<GeometrySync, NUM_VERTEX_BUFFERS + 1> geometry_syncs{};
+    static constexpr u32 EXTRA_SYNC_BASE = NUM_VERTEX_BUFFERS + 1;
+    static constexpr u32 NUM_EXTRA_SYNC_SLOTS = 64 - EXTRA_SYNC_BASE;
+    std::array<GeometrySync, NUM_EXTRA_SYNC_SLOTS> extra_syncs{};
     /// The buffer a binding slot last touched in the LRU, and in which frame (TouchBufferOnce).
     struct TouchMemo {
         u64 frame{~u64{0}};
@@ -934,6 +941,8 @@ private:
     };
     std::array<TouchMemo, NUM_VERTEX_BUFFERS> vertex_touches{};
     std::array<std::array<TouchMemo, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> uniform_touches{};
+    std::array<std::array<TouchMemo, NUM_STORAGE_BUFFERS>, NUM_STAGES> storage_touches{};
+    std::array<TouchMemo, NUM_STORAGE_BUFFERS> compute_storage_touches{};
     void TouchBufferOnce(TouchMemo& memo, Buffer& buffer, BufferId buffer_id) noexcept;
     /// FindBuffer's recent results by caching page.
     struct FindMemo {

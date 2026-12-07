@@ -119,8 +119,8 @@ void BufferArena::OutsideRenderPass(std::source_location location) {
 }
 
 void BufferArena::Copy(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies,
-                       CopyMode mode, bool barrier) {
-    Submit(Op::Copy, CopyBody{src, dst, mode, barrier}, copies);
+                       CopyMode mode, bool barrier, bool pre_barrier) {
+    Submit(Op::Copy, CopyBody{src, dst, mode, barrier, pre_barrier}, copies);
 }
 
 void BufferArena::CopyBarrier(Barrier barrier) {
@@ -309,9 +309,22 @@ void BufferArena::Exec(const CopyBody& body, std::span<const VkBufferCopy> span)
     }
     boost::container::small_vector<VkBufferCopy, 8> copies(span.begin(), span.end());
     if (body.mode == CopyMode::UploadBuffer) {
+        const bool emit_pre = body.pre_barrier && !scheduler.ConsumeUploadPreBarrier();
         scheduler.RecordWithUploadBuffer(
-            [src = body.src, dst = body.dst, copies = std::move(copies)](
+            [src = body.src, dst = body.dst, copies = std::move(copies), emit_pre](
                 vk::CommandBuffer, vk::CommandBuffer upload_cmdbuf) {
+                if (emit_pre) {
+                    static constexpr VkMemoryBarrier PRIOR_SUBMISSION_BARRIER{
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                        .pNext = nullptr,
+                        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                        .dstAccessMask =
+                            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    };
+                    upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                                  PRIOR_SUBMISSION_BARRIER);
+                }
                 upload_cmdbuf.CopyBuffer(src, dst, copies);
             });
         return;

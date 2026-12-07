@@ -13,6 +13,7 @@
 
 #include "common/cityhash.h"
 #include "common/common_types.h"
+#include "common/settings.h"
 
 namespace VideoCommon {
 
@@ -53,13 +54,12 @@ public:
     /// Multi-entry associative history per slot to allow round-robin reuse across 12+ karts
     static constexpr size_t HistoryWays = 16;
 
-    struct HistoryEntry {
+    struct HistoryMeta {
         Ref ref{};
         u64 tick{};
         u64 device_addr{};
-        u32 size{};
         u64 hash{};
-        std::array<u8, MaxBytes> bytes{};
+        u32 size{};
     };
 
     struct Slot {
@@ -72,7 +72,8 @@ public:
         u64 hash{};
         u8 history_next{};
         std::array<u8, MaxBytes> bytes{};
-        std::array<HistoryEntry, HistoryWays> history{};
+        std::array<HistoryMeta, HistoryWays> history_meta{};
+        std::array<std::array<u8, MaxBytes>, HistoryWays> history_bytes{};
     };
 
     void Reset() noexcept {
@@ -84,7 +85,7 @@ public:
                 slot.direct = 0;
                 slot.hash = 0;
                 slot.history_next = 0;
-                for (auto& h : slot.history) {
+                for (auto& h : slot.history_meta) {
                     h.size = 0;
                     h.tick = 0;
                     h.device_addr = 0;
@@ -129,10 +130,19 @@ template <class Runtime, class DeviceMemory>
     Reuse& reuse = UniformStreamReuseState<typename Runtime::StreamUniformRef>();
     typename Reuse::Slot& slot = reuse.slots[stage][index];
     slot.device_addr = device_addr;
+    const bool fast_ops = Settings::values.fast_buffer_cache_ops.GetValue();
     if (slot.direct != 0) {
         // A slot whose bytes change every bind: read straight into its bytes, no compare (from
         // skolvolt 9267908a3d). The bytes stay the last bind's, for keeps and their verify.
         --slot.direct;
+        if (fast_ops) {
+            const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
+            device_memory.ReadBlockUnsafe(device_addr, span.data(), size);
+            slot.size = size;
+            slot.ref = runtime.LastStreamUniformRef();
+            slot.tick = runtime.CurrentTick();
+            return true;
+        }
         device_memory.ReadBlockUnsafe(device_addr, slot.bytes.data(), size);
         slot.size = size;
         slot.hash = Common::CityHash64(reinterpret_cast<const char*>(slot.bytes.data()), size);
@@ -142,15 +152,22 @@ template <class Runtime, class DeviceMemory>
         slot.tick = runtime.CurrentTick();
         return true;
     }
-    u8* const scratch = reuse.scratch.data();
-    device_memory.ReadBlockUnsafe(device_addr, scratch, size);
+    const u8* src_ptr = nullptr;
+    if (fast_ops && (device_addr & 0xFFFULL) + size <= 0x1000ULL) {
+        src_ptr = device_memory.template GetPointer<u8>(device_addr);
+    }
+    if (src_ptr == nullptr) {
+        u8* const scratch = reuse.scratch.data();
+        device_memory.ReadBlockUnsafe(device_addr, scratch, size);
+        src_ptr = scratch;
+    }
     const u64 current_tick = runtime.CurrentTick();
-    const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(scratch), size);
+    const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(src_ptr), size);
 
     // 1. Check immediate previous bind
     const bool same_bytes =
         slot.size == size && slot.device_addr == device_addr && slot.hash == hash &&
-        std::memcmp(slot.bytes.data(), scratch, size) == 0;
+        std::memcmp(slot.bytes.data(), src_ptr, size) == 0;
     if (same_bytes && slot.tick == current_tick) {
         slot.misses = 0;
         runtime.RebindStreamUniform(slot.ref, size);
@@ -159,9 +176,10 @@ template <class Runtime, class DeviceMemory>
 
     // 2. Check multi-entry associative history by device_addr (e.g. 12 karts in a race)
     for (size_t i = 0; i < Reuse::HistoryWays; ++i) {
-        auto& h = slot.history[i];
+        auto& h = slot.history_meta[i];
         if (h.size == size && h.device_addr == device_addr && h.tick == current_tick) {
-            if (h.hash == hash && std::memcmp(h.bytes.data(), scratch, size) == 0) {
+            auto& h_bytes = slot.history_bytes[i];
+            if (h.hash == hash && std::memcmp(h_bytes.data(), src_ptr, size) == 0) {
                 // CACHE HIT: Rebind previous allocation for this device_addr
                 slot.misses = 0;
                 slot.ref = h.ref;
@@ -169,25 +187,25 @@ template <class Runtime, class DeviceMemory>
                 slot.device_addr = device_addr;
                 slot.size = size;
                 slot.hash = hash;
-                std::memcpy(slot.bytes.data(), scratch, size);
+                std::memcpy(slot.bytes.data(), src_ptr, size);
                 runtime.RebindStreamUniform(h.ref, size);
                 return true;
             }
             // Same device_addr but bytes changed: update this entry directly
             const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
-            std::memcpy(span.data(), scratch, size);
+            std::memcpy(span.data(), src_ptr, size);
             const auto new_ref = runtime.LastStreamUniformRef();
             slot.ref = new_ref;
             slot.tick = current_tick;
             slot.device_addr = device_addr;
             slot.size = size;
             slot.hash = hash;
-            std::memcpy(slot.bytes.data(), scratch, size);
+            std::memcpy(slot.bytes.data(), src_ptr, size);
 
             h.ref = new_ref;
             h.tick = current_tick;
             h.hash = hash;
-            std::memcpy(h.bytes.data(), scratch, size);
+            std::memcpy(h_bytes.data(), src_ptr, size);
 
             if (++slot.misses >= Reuse::MissStreak) {
                 slot.misses = 0;
@@ -199,7 +217,7 @@ template <class Runtime, class DeviceMemory>
 
     // 3. New device_addr: allocate from stream buffer
     const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
-    std::memcpy(span.data(), scratch, size);
+    std::memcpy(span.data(), src_ptr, size);
     const auto ref = runtime.LastStreamUniformRef();
 
     slot.ref = ref;
@@ -207,17 +225,18 @@ template <class Runtime, class DeviceMemory>
     slot.device_addr = device_addr;
     slot.size = size;
     slot.hash = hash;
-    std::memcpy(slot.bytes.data(), scratch, size);
+    std::memcpy(slot.bytes.data(), src_ptr, size);
 
     // Record into round-robin history slot
-    auto& h = slot.history[slot.history_next];
-    slot.history_next = static_cast<u8>((slot.history_next + 1) % Reuse::HistoryWays);
+    const u8 next_idx = slot.history_next;
+    auto& h = slot.history_meta[next_idx];
+    slot.history_next = static_cast<u8>((next_idx + 1) % Reuse::HistoryWays);
     h.ref = ref;
     h.tick = current_tick;
     h.device_addr = device_addr;
     h.size = size;
     h.hash = hash;
-    std::memcpy(h.bytes.data(), scratch, size);
+    std::memcpy(slot.history_bytes[next_idx].data(), src_ptr, size);
 
     if (++slot.misses >= Reuse::MissStreak) {
         slot.misses = 0;

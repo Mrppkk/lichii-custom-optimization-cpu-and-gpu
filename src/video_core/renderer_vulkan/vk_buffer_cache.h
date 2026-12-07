@@ -69,8 +69,15 @@ public:
 
     void MarkUsage(u64 offset, u64 size) noexcept;
 
+    void PrepareUsageForCurrentTick() noexcept;
+
+    [[nodiscard]] bool NeedsUploadPreBarrier() const noexcept {
+        return needs_upload_pre_barrier;
+    }
+
     void ResetUsageTracking() noexcept {
         tracker.Reset();
+        needs_upload_pre_barrier = false;
     }
 
     [[nodiscard]] u64 LastUsageTick() const noexcept {
@@ -102,6 +109,7 @@ private:
     u64 last_usage_tick{};
     bool is_null{};
     bool sparse_compatible{};
+    bool needs_upload_pre_barrier{};
 };
 
 class QuadArrayIndexBuffer;
@@ -199,7 +207,7 @@ public:
 
     [[nodiscard]] StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
-    bool CanReorderUpload(const Buffer& buffer, std::span<const VideoCommon::BufferCopy> copies);
+    bool CanReorderUpload(Buffer& buffer, std::span<const VideoCommon::BufferCopy> copies);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
@@ -207,7 +215,7 @@ public:
 
     void CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
-                    bool can_reorder_upload = false);
+                    bool can_reorder_upload = false, bool upload_pre_barrier = false);
 
     void PostCopyBarrier();
 

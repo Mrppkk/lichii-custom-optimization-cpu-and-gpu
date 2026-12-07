@@ -771,6 +771,9 @@ struct Values {
                                                   true,
                                                   true};
 
+    SwitchableSetting<bool> fast_buffer_cache_ops{
+        linkage, true, "fast_buffer_cache_ops", Category::RendererAdvanced};
+
     // The GPU render thread (video_core/gpu_split.cpp, the render follower): records Vulkan
     // commands off the GPU back thread. Experimental, so off by default; EDEN_NX2_RENDER_FOLLOWER
     // overrides it either way.

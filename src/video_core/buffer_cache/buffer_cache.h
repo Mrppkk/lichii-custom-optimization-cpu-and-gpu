@@ -2404,7 +2404,21 @@ void BufferCache<P>::BindHostIndexBuffer() {
             auto upload_staging = runtime.UploadStagingBuffer(size);
             std::array<BufferCopy, 1> copies{{BufferCopy{.src_offset = upload_staging.offset, .dst_offset = 0, .size = size}}};
             std::memcpy(upload_staging.mapped_span.data(), draw_state.inline_index_draw_indexes.data(), size);
-            runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true);
+            if constexpr (requires {
+                              buffer.NeedsUploadPreBarrier();
+                              runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true,
+                                                 true, false);
+                          }) {
+                const bool fast_ops = Settings::values.fast_buffer_cache_ops.GetValue();
+                const bool can_reorder = fast_ops && runtime.CanReorderUpload(buffer, copies);
+                runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true, can_reorder,
+                                   can_reorder && buffer.NeedsUploadPreBarrier());
+                if (can_reorder) {
+                    buffer.MarkUsage(0, size);
+                }
+            } else {
+                runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true);
+            }
         } else {
             buffer.ImmediateUpload(0, draw_state.inline_index_draw_indexes);
         }
@@ -2632,15 +2646,19 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
         return;
     }
-    const Binding& binding = channel_state->uniform_buffers[stage][index];
+    Binding& binding = channel_state->uniform_buffers[stage][index];
     const DAddr device_addr = binding.device_addr;
     const u32 size = (std::min)(binding.size, (*channel_state->uniform_buffer_sizes)[stage][index]);
-    Buffer& buffer = slot_buffers[binding.buffer_id];
+    const bool fast_ops = Settings::values.fast_buffer_cache_ops.GetValue();
     const bool has_host_buffer = binding.buffer_id != NULL_BUFFER_ID;
+    const bool has_mapped_addr =
+        has_host_buffer ||
+        (!IS_OPENGL && fast_ops && device_addr != 0 &&
+         (device_addr >> CACHING_PAGEBITS) < page_table.size());
     // Native programs keep tables next to their code in a 64 KiB bank read with indirect offsets
     // (Splatoon Raiders: the dialogue box corners in c1). Writes to that memory can go unnoticed by
     // the memory tracker, leaving stale host contents, so upload such a bank again once per frame.
-    const bool native_bank = has_host_buffer &&
+    const bool native_bank = (fast_ops ? has_mapped_addr : has_host_buffer) &&
                              (*channel_state->uniform_buffer_sizes)[stage][index] == 0x10000 &&
                              size != 0 && gpu_memory != nullptr && gpu_memory->UsesNativeTiling();
     bool verify_kept = false;
@@ -2674,15 +2692,50 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         }
         uniform_keep.clean[stage] &= ~(1u << index);
     }
+    const bool can_skip_cache_lookup =
+        fast_ops && !IS_OPENGL && !native_bank && has_mapped_addr &&
+        size <= channel_state->uniform_buffer_skip_cache_size &&
+        !memory_tracker.IsRegionGpuModified(device_addr, size);
+    if (can_skip_cache_lookup) {
+        channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
+        channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
+        bool streamed = false;
+        if constexpr (VideoCommon::StreamUniformReusable<Runtime>) {
+            if (VideoCommon::UniformStreamReuseEnabled() && !Nx2Owes(device_addr, size)) {
+                streamed = VideoCommon::BindSmallUniformReusing(
+                    runtime, device_memory, stage, index, binding_index, device_addr, size);
+                if (streamed) {
+                    uniform_keep.clean[stage] |= 1u << index;
+                    uniform_keep.ranges[stage][index] = {device_addr, size};
+                    ++uniform_keep.streamed_binds;
+                }
+            }
+        }
+        if (!streamed) {
+            const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
+            device_memory.ReadBlockUnsafe(device_addr, span.data(), size);
+            if constexpr (requires { runtime.LastStreamUniformRef().buffer; }) {
+                const auto stream = runtime.LastStreamUniformRef();
+                Nx2PatchOwed(device_addr, size, stream.buffer, stream.offset,
+                             Tegra::Nx2ListIndirect::OwedReader::GraphicsUniform);
+            }
+        }
+        return;
+    }
+    if (!has_host_buffer && has_mapped_addr) {
+        binding.buffer_id = FindBuffer(device_addr, binding.size, false);
+    }
+    Buffer& buffer = slot_buffers[binding.buffer_id];
+    const bool resolved_host_buffer = binding.buffer_id != NULL_BUFFER_ID;
     // A kept range binds a stream allocation, not the buffer: the buffer is touched once it is
     // read.
     TouchBufferOnce(uniform_touches[stage][index], buffer, binding.buffer_id);
-    const u32 offset = has_host_buffer ? buffer.Offset(device_addr) : 0;
+    const u32 offset = resolved_host_buffer ? buffer.Offset(device_addr) : 0;
     const bool needs_alignment_stream = [&]() {
         if constexpr (IS_OPENGL) {
             return false;
         } else {
-            if (!has_host_buffer) {
+            if (!resolved_host_buffer) {
                 return false;
             }
             const u32 alignment = runtime.GetUniformBufferAlignment();
@@ -2710,7 +2763,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         }
     }
     const bool use_fast_buffer = needs_alignment_stream
-        || (has_host_buffer && size <= channel_state->uniform_buffer_skip_cache_size
+        || (resolved_host_buffer && size <= channel_state->uniform_buffer_skip_cache_size
             && !memory_tracker.IsRegionGpuModified(device_addr, size));
     if (use_fast_buffer) {
         if constexpr (IS_OPENGL) {
@@ -2765,8 +2818,9 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                   "Uniform keep verify: stage {} slot {} at {:#x}+{:#x} is no longer streamed",
                   stage, index, device_addr, size);
     }
-    if (SynchronizeBuffer(buffer, device_addr, size,
-                          Tegra::Nx2ListIndirect::OwedReader::GraphicsUniform)) {
+    if (SynchronizeStorageOrUniformBuffer(24 + static_cast<u32>((stage + index) % 7),
+                                          binding.buffer_id, device_addr, size,
+                                          Tegra::Nx2ListIndirect::OwedReader::GraphicsUniform)) {
         ++channel_state->uniform_cache_hits[0];
     }
     // Skip binding if it's not needed and if the bound buffer is not the fast version
@@ -2914,9 +2968,16 @@ void BufferCache<P>::BindHostGraphicsStorageBuffers(size_t stage) {
             return;
         }
         Buffer& buffer = slot_buffers[binding.buffer_id];
-        TouchBuffer(buffer, binding.buffer_id);
         const u32 size = binding.size;
-        SynchronizeBuffer(buffer, binding.device_addr, size);
+        if (Settings::values.fast_buffer_cache_ops.GetValue()) {
+            TouchBufferOnce(storage_touches[stage][index], buffer, binding.buffer_id);
+            SynchronizeStorageOrUniformBuffer(
+                8 + static_cast<u32>((stage * 4 + (index & 3)) % 16), binding.buffer_id,
+                binding.device_addr, size);
+        } else {
+            TouchBuffer(buffer, binding.buffer_id);
+            SynchronizeBuffer(buffer, binding.device_addr, size);
+        }
 
         const u32 offset = buffer.Offset(binding.device_addr);
         buffer.MarkUsage(offset, size);
@@ -3074,9 +3135,15 @@ void BufferCache<P>::BindHostComputeStorageBuffers() {
             return;
         }
         Buffer& buffer = slot_buffers[binding.buffer_id];
-        TouchBuffer(buffer, binding.buffer_id);
         const u32 size = binding.size;
-        SynchronizeBuffer(buffer, binding.device_addr, size);
+        if (Settings::values.fast_buffer_cache_ops.GetValue()) {
+            TouchBufferOnce(compute_storage_touches[index], buffer, binding.buffer_id);
+            SynchronizeStorageOrUniformBuffer(index & 7, binding.buffer_id, binding.device_addr,
+                                              size);
+        } else {
+            TouchBuffer(buffer, binding.buffer_id);
+            SynchronizeBuffer(buffer, binding.device_addr, size);
+        }
 
         const u32 offset = buffer.Offset(binding.device_addr);
         buffer.MarkUsage(offset, size);
@@ -3135,6 +3202,12 @@ void BufferCache<P>::DoUpdateGraphicsBuffers(bool is_indexed) {
         UpdateVertexBuffers();
         UpdateTransformFeedbackBuffers();
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            if (Settings::values.fast_buffer_cache_ops.GetValue() &&
+                channel_state->enabled_uniform_buffer_masks[stage] == 0 &&
+                channel_state->enabled_storage_buffers[stage] == 0 &&
+                channel_state->enabled_texture_buffers[stage] == 0) {
+                continue;
+            }
             UpdateUniformBuffers(stage);
             UpdateStorageBuffers(stage);
             UpdateTextureBuffers(stage);
@@ -3296,6 +3369,20 @@ void BufferCache<P>::UpdateUniformBuffers(size_t stage) {
         // Mark as dirty
         if constexpr (HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS) {
             channel_state->dirty_uniform_buffers[stage] |= 1U << index;
+        }
+        if constexpr (!IS_OPENGL) {
+            if (Settings::values.fast_buffer_cache_ops.GetValue() && binding.device_addr != 0 &&
+                (binding.device_addr >> CACHING_PAGEBITS) < page_table.size() &&
+                channel_state->uniform_buffer_sizes != nullptr) {
+                const u32 slot_size = (*channel_state->uniform_buffer_sizes)[stage][index];
+                const u32 used_size = (std::min)(binding.size, slot_size);
+                const bool native_bank = slot_size == 0x10000 && gpu_memory != nullptr &&
+                                         gpu_memory->UsesNativeTiling();
+                if (used_size > 0 && used_size <= channel_state->uniform_buffer_skip_cache_size &&
+                    !native_bank && !memory_tracker.IsRegionGpuModified(binding.device_addr, used_size)) {
+                    return;
+                }
+            }
         }
         // Resolve buffer
         binding.buffer_id = FindBuffer(binding.device_addr, binding.size, false);
@@ -4099,6 +4186,32 @@ void BufferCache<P>::SynchronizeGeometryBuffer(u32 slot, BufferId buffer_id, DAd
 }
 
 template <class P>
+bool BufferCache<P>::SynchronizeStorageOrUniformBuffer(
+    u32 sync_slot, BufferId buffer_id, DAddr device_addr, u32 size,
+    Tegra::Nx2ListIndirect::OwedReader reader) {
+    Buffer& buffer = slot_buffers[buffer_id];
+    if (!Settings::values.fast_buffer_cache_ops.GetValue() || Nx2Owes(device_addr, size)) {
+        return SynchronizeBuffer(buffer, device_addr, size, reader);
+    }
+    const u32 tracker_slot = EXTRA_SYNC_BASE + sync_slot;
+    GeometrySync& sync = extra_syncs[sync_slot];
+    if (memory_tracker.IsSynchronized(tracker_slot) && sync.buffer_id == buffer_id &&
+        sync.device_addr == device_addr && sync.size == size &&
+        sync.deletions == buffer_deletions) {
+        return true;
+    }
+    const bool result = SynchronizeBuffer(buffer, device_addr, size, reader);
+    sync = GeometrySync{
+        .buffer_id = buffer_id,
+        .device_addr = device_addr,
+        .size = size,
+        .deletions = buffer_deletions,
+    };
+    memory_tracker.WatchSynchronized(tracker_slot, device_addr, size);
+    return result;
+}
+
+template <class P>
 void BufferCache<P>::UploadMemory(Buffer& buffer, u64 total_size_bytes, u64 largest_copy,
                                   std::span<BufferCopy> copies) {
     if constexpr (USE_MEMORY_MAPS_FOR_UPLOADS) {
@@ -4154,7 +4267,21 @@ void BufferCache<P>::MappedUploadMemory([[maybe_unused]] Buffer& buffer,
             copy.src_offset += upload_staging.offset;
         }
         const bool can_reorder = runtime.CanReorderUpload(buffer, copies);
-        runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true, can_reorder);
+        if constexpr (requires {
+                          buffer.NeedsUploadPreBarrier();
+                          runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true,
+                                             can_reorder, false);
+                      }) {
+            runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true, can_reorder,
+                               can_reorder && buffer.NeedsUploadPreBarrier());
+            if (can_reorder && Settings::values.fast_buffer_cache_ops.GetValue()) {
+                for (const auto& copy : copies) {
+                    buffer.MarkUsage(copy.dst_offset, copy.size);
+                }
+            }
+        } else {
+            runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true, can_reorder);
+        }
     }
 }
 
@@ -4198,7 +4325,21 @@ void BufferCache<P>::InlineMemoryImplementation(DAddr dest_address, size_t copy_
         u8* const src_pointer = upload_staging.mapped_span.data();
         std::memcpy(src_pointer, inlined_buffer.data(), copy_size);
         const bool can_reorder = runtime.CanReorderUpload(buffer, copies);
-        runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true, can_reorder);
+        if constexpr (requires {
+                          buffer.NeedsUploadPreBarrier();
+                          runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true,
+                                             can_reorder, false);
+                      }) {
+            runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true, can_reorder,
+                               can_reorder && buffer.NeedsUploadPreBarrier());
+            if (can_reorder && Settings::values.fast_buffer_cache_ops.GetValue()) {
+                for (const auto& copy : copies) {
+                    buffer.MarkUsage(copy.dst_offset, copy.size);
+                }
+            }
+        } else {
+            runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true, can_reorder);
+        }
     } else {
         buffer.ImmediateUpload(buffer.Offset(dest_address), inlined_buffer.first(copy_size));
     }

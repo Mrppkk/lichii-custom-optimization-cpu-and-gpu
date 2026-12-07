@@ -1313,6 +1313,7 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         // Keep the copies in the tick that protects their staging regions and buffer lifetimes.
         FlushUploads();
     }
+    upload_pre_barrier_emitted = false;
     if (VideoCommon::Nx2Profile::Enabled()) {
         g_profile_submits.fetch_add(1, std::memory_order_relaxed);
         ReportSubmitCounts();

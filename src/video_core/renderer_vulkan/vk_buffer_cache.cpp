@@ -150,7 +150,32 @@ Buffer::Buffer(BufferCacheRuntime& runtime, DAddr cpu_addr_, u64 size_bytes_,
     }
 }
 
+void Buffer::PrepareUsageForCurrentTick() noexcept {
+    if (last_usage_tick == 0) {
+        return;
+    }
+    const u64 now = arena->Now();
+    if (last_usage_tick == now) {
+        return;
+    }
+    if (arena->IsFree(last_usage_tick)) {
+        tracker.Reset();
+        needs_upload_pre_barrier = false;
+        last_usage_tick = 0;
+        return;
+    }
+    // Without BufferArena active, arena->Now() == scheduler.CurrentTick() (real Vulkan tick).
+    if (!arena->Clock()) {
+        tracker.Reset();
+        needs_upload_pre_barrier = true;
+        last_usage_tick = 0;
+    }
+}
+
 void Buffer::MarkUsage(u64 offset, u64 size) noexcept {
+    if (Settings::values.fast_buffer_cache_ops.GetValue()) {
+        PrepareUsageForCurrentTick();
+    }
     tracker.Track(offset, size);
     last_usage_tick = arena->Now();
 }
@@ -620,10 +645,13 @@ bool BufferCacheRuntime::IsFreeNow(u64 tick) {
     return scheduler.IsFree(tick);
 }
 
-bool BufferCacheRuntime::CanReorderUpload(const Buffer& buffer,
+bool BufferCacheRuntime::CanReorderUpload(Buffer& buffer,
                                           std::span<const VideoCommon::BufferCopy> copies) {
     if (Settings::values.disable_buffer_reorder) {
         return false;
+    }
+    if (Settings::values.fast_buffer_cache_ops.GetValue()) {
+        buffer.PrepareUsageForCurrentTick();
     }
     const bool can_use_upload_cmdbuf =
         std::ranges::all_of(copies, [&](const VideoCommon::BufferCopy& copy) {
@@ -634,7 +662,7 @@ bool BufferCacheRuntime::CanReorderUpload(const Buffer& buffer,
 
 void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
                                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
-                                    bool can_reorder_upload) {
+                                    bool can_reorder_upload, bool upload_pre_barrier) {
     if (dst_buffer == VK_NULL_HANDLE || src_buffer == VK_NULL_HANDLE) {
         return;
     }
@@ -643,8 +671,10 @@ void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
     std::ranges::transform(copies, vk_copies.begin(), MakeBufferCopy);
     const std::span<const VkBufferCopy> span{vk_copies.data(), vk_copies.size()};
     const bool stream = src_buffer == UploadPool().StreamBuf();
-    if (stream && can_reorder_upload) {
-        arena.Copy(src_buffer, dst_buffer, span, BufferArena::CopyMode::UploadBuffer, false);
+    const bool fast_ops = Settings::values.fast_buffer_cache_ops.GetValue();
+    if ((stream || fast_ops) && can_reorder_upload) {
+        arena.Copy(src_buffer, dst_buffer, span, BufferArena::CopyMode::UploadBuffer, false,
+                   fast_ops && upload_pre_barrier);
         return;
     }
     arena.OutsideRenderPass();
