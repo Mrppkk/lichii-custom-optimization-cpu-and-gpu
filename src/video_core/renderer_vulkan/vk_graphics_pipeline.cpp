@@ -2355,6 +2355,40 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, u64 vs_spirv_hash,
     if (dynamic.depth_bounds_enable && !device.IsDepthBoundsSupported()) {
         LOG_WARNING(Render_Vulkan, "Depth bounds is enabled but not supported");
     }
+    const bool use_dynamic_rendering = render_pass == VK_NULL_HANDLE;
+    std::array<VkFormat, Maxwell::NumRenderTargets> dynamic_color_formats{};
+    VkFormat dynamic_depth_format{VK_FORMAT_UNDEFINED};
+    VkFormat dynamic_stencil_format{VK_FORMAT_UNDEFINED};
+    const u32 dynamic_color_count{
+        use_dynamic_rendering ? static_cast<u32>(NumAttachments(key.state)) : 0U};
+    if (use_dynamic_rendering) {
+        for (size_t index = 0; index < dynamic_color_count; ++index) {
+            const PixelFormat pf = DecodeFormat(key.state.color_formats[index]);
+            dynamic_color_formats[index] =
+                pf == PixelFormat::Invalid
+                    ? VK_FORMAT_UNDEFINED
+                    : MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, pf).format;
+        }
+        if (key.state.depth_enabled != 0) {
+            const auto depth_format{
+                static_cast<Tegra::DepthFormat>(key.state.depth_format.Value())};
+            const PixelFormat pf = PixelFormatFromDepthFormat(depth_format);
+            if (pf != PixelFormat::Invalid) {
+                const VkFormat vk_depth_format =
+                    MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, pf).format;
+                const auto surface_type = GetRenderPassSurfaceType(pf);
+                if (surface_type == VideoCore::Surface::SurfaceType::Depth ||
+                    surface_type == VideoCore::Surface::SurfaceType::DepthStencil) {
+                    dynamic_depth_format = vk_depth_format;
+                }
+                if (surface_type == VideoCore::Surface::SurfaceType::Stencil ||
+                    surface_type == VideoCore::Surface::SurfaceType::DepthStencil) {
+                    dynamic_stencil_format = vk_depth_format;
+                }
+            }
+        }
+    }
+
     static_vector<VkPipelineColorBlendAttachmentState, Maxwell::NumRenderTargets> cb_attachments;
     const size_t num_attachments{NumAttachments(key.state)};
     for (size_t index = 0; index < num_attachments; ++index) {
@@ -2371,8 +2405,14 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, u64 vs_spirv_hash,
             write_mask |= mask[i] ? mask_table[i] : 0;
         }
         write_mask &= ColorOutputMask(index);
+        const bool format_supports_blend =
+            !use_dynamic_rendering ||
+            (dynamic_color_formats[index] != VK_FORMAT_UNDEFINED &&
+             device.IsFormatSupported(dynamic_color_formats[index],
+                                      VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT,
+                                      FormatType::Optimal));
         cb_attachments.push_back({
-            .blendEnable = blend.enable != 0,
+            .blendEnable = (blend.enable != 0 && format_supports_blend) ? VK_TRUE : VK_FALSE,
             .srcColorBlendFactor = MaxwellToVK::BlendFactor(blend.SourceRGBFactor()),
             .dstColorBlendFactor = MaxwellToVK::BlendFactor(blend.DestRGBFactor()),
             .colorBlendOp = MaxwellToVK::BlendEquation(blend.EquationRGB()),
@@ -2564,39 +2604,6 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, u64 vs_spirv_hash,
         flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     }
 
-    const bool use_dynamic_rendering = render_pass == VK_NULL_HANDLE;
-    std::array<VkFormat, Maxwell::NumRenderTargets> dynamic_color_formats{};
-    VkFormat dynamic_depth_format{VK_FORMAT_UNDEFINED};
-    VkFormat dynamic_stencil_format{VK_FORMAT_UNDEFINED};
-    const u32 dynamic_color_count{
-        use_dynamic_rendering ? static_cast<u32>(NumAttachments(key.state)) : 0U};
-    if (use_dynamic_rendering) {
-        for (size_t index = 0; index < dynamic_color_count; ++index) {
-            const PixelFormat pf = DecodeFormat(key.state.color_formats[index]);
-            dynamic_color_formats[index] =
-                pf == PixelFormat::Invalid
-                    ? VK_FORMAT_UNDEFINED
-                    : MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, pf).format;
-        }
-        if (key.state.depth_enabled != 0) {
-            const auto depth_format{
-                static_cast<Tegra::DepthFormat>(key.state.depth_format.Value())};
-            const PixelFormat pf = PixelFormatFromDepthFormat(depth_format);
-            if (pf != PixelFormat::Invalid) {
-                const VkFormat vk_depth_format =
-                    MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, pf).format;
-                const auto surface_type = GetRenderPassSurfaceType(pf);
-                if (surface_type == VideoCore::Surface::SurfaceType::Depth ||
-                    surface_type == VideoCore::Surface::SurfaceType::DepthStencil) {
-                    dynamic_depth_format = vk_depth_format;
-                }
-                if (surface_type == VideoCore::Surface::SurfaceType::Stencil ||
-                    surface_type == VideoCore::Surface::SurfaceType::DepthStencil) {
-                    dynamic_stencil_format = vk_depth_format;
-                }
-            }
-        }
-    }
     const VkPipelineRenderingCreateInfo rendering_ci{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
         .pNext = nullptr,
@@ -2636,8 +2643,11 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, u64 vs_spirv_hash,
                 case VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT:
                 case VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT:
                 case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT:
+                    part_d_dynamic_states.push_back(state);
+                    break;
                 case VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT:
                 case VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT:
+                    part_bc_dynamic_states.push_back(state);
                     part_d_dynamic_states.push_back(state);
                     break;
                 default:
@@ -2861,7 +2871,7 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, u64 vs_spirv_hash,
                     .pDepthStencilState = nullptr,
                     .pColorBlendState = nullptr,
                     .pDynamicState = nullptr,
-                    .layout = VK_NULL_HANDLE,
+                    .layout = pipeline_layout,
                     .renderPass = VK_NULL_HANDLE,
                     .subpass = 0,
                     .basePipelineHandle = nullptr,

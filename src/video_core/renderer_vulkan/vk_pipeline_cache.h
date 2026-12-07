@@ -429,6 +429,9 @@ private:
     DynamicFeatures dynamic_features;
     std::unique_ptr<GplCache> gpl_cache;
     std::jthread menu_prewarm_thread;
+    std::atomic<bool> menu_prewarm_active{false};
+    std::atomic<bool> menu_prewarm_pause_requested{false};
+    std::atomic<u32> menu_prewarm_runtime_misses{0};
 };
 
 } // namespace Vulkan

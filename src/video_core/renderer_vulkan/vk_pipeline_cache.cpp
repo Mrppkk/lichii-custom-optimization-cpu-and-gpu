@@ -2253,13 +2253,24 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
     }
 
     const auto begin = std::chrono::steady_clock::now();
-    const size_t max_in_flight = is_menu_background ? 8 : 64;
+    const size_t max_in_flight = is_menu_background ? 12 : 64;
     const size_t checkpoint_interval = is_menu_background ? 256 : 512;
 
-    size_t cpu_threads = 1;
+    if (is_menu_background) {
+        menu_prewarm_runtime_misses.store(0, std::memory_order_relaxed);
+        menu_prewarm_pause_requested.store(false, std::memory_order_relaxed);
+        menu_prewarm_active.store(true, std::memory_order_relaxed);
+    }
+    SCOPE_EXIT {
+        if (is_menu_background) {
+            menu_prewarm_active.store(false, std::memory_order_relaxed);
+        }
+    };
+
+    const size_t hw = std::thread::hardware_concurrency();
+    size_t cpu_threads = is_menu_background ? (hw >= 6 ? 2 : 1) : 1;
     size_t driver_threads = 1;
     if (!is_menu_background) {
-        const size_t hw = std::thread::hardware_concurrency();
         const size_t total_boot_workers = hw > 2 ? hw - 1 : 2;
         driver_threads = std::min<size_t>(2, total_boot_workers / 2);
         cpu_threads = std::max<size_t>(1, total_boot_workers - driver_threads);
@@ -2306,8 +2317,11 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
     std::atomic<size_t> total_built{0};
     std::atomic<size_t> total_submitted{0};
     bool skipped = false;
+    bool paused_for_gameplay = false;
     size_t pairs_entries = 0;
     bool pairs_pending = false;
+    u64 pairs_file_size = 0;
+    u64 last_file_pos = 0;
     const u64 total_expected = ShaderWarm::ReadWarmCount(pairs_file);
 
     LOG_INFO(Render_Vulkan,
@@ -2316,10 +2330,21 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
              is_menu_background ? "Menu shader pre-warm" : "Shader pairs precache", total_expected,
              cpu_threads + driver_threads, cpu_threads, driver_threads, use_gpl, max_in_flight);
 
+    const auto should_stop = [&]() {
+        if (stop_loading.stop_requested() || ShaderWarm::TakeSkipWarm()) {
+            skipped = true;
+            return true;
+        }
+        if (is_menu_background && menu_prewarm_pause_requested.load(std::memory_order_relaxed)) {
+            paused_for_gameplay = true;
+            return true;
+        }
+        return false;
+    };
+
     auto wait_for_slot = [&]() -> bool {
         while (true) {
-            if (stop_loading.stop_requested() || ShaderWarm::TakeSkipWarm()) {
-                skipped = true;
+            if (should_stop()) {
                 return false;
             }
             {
@@ -2338,8 +2363,7 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
 
     auto wait_until_drained = [&]() -> bool {
         while (true) {
-            if (stop_loading.stop_requested() || ShaderWarm::TakeSkipWarm()) {
-                skipped = true;
+            if (should_stop()) {
                 return false;
             }
             {
@@ -2363,6 +2387,7 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
         std::ifstream file(pairs_file, std::ios::binary);
         file.exceptions(std::ifstream::failbit);
         const u64 file_size = static_cast<u64>(std::filesystem::file_size(pairs_file));
+        pairs_file_size = file_size;
         const std::streampos end_pos = static_cast<std::streamoff>(file_size);
         std::array<char, 8> magic;
         u32 version{};
@@ -2423,6 +2448,7 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
             ps_env.Deserialize(file, end_pos);
             std::array<u64, 6> unique_hashes{};
             file.read(reinterpret_cast<char*>(unique_hashes.data()), sizeof(unique_hashes));
+            last_file_pos = static_cast<u64>(file.tellg());
             ++pairs_entries;
 
             size_t pair_hash = static_cast<size_t>(unique_hashes[1]);
@@ -2578,7 +2604,7 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
                     }
                 }
                 read_since_checkpoint = 0;
-                if (skipped || stop_loading.stop_requested()) {
+                if (skipped || paused_for_gameplay || stop_loading.stop_requested()) {
                     break;
                 }
             }
@@ -2590,9 +2616,8 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
     }
 
     while (!batch.Idle()) {
-        if (stop_loading.stop_requested() || ShaderWarm::TakeSkipWarm()) {
+        if (should_stop()) {
             pairs_scheduler.Cancel(batch);
-            skipped = true;
             break;
         }
         if (callback) {
@@ -2604,7 +2629,21 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
     batch.Wait();
     pairs_scheduler.Shutdown();
 
-    if (pairs_pending && !skipped && !stop_loading.stop_requested()) {
+    if (paused_for_gameplay && pairs_pending && !stop_loading.stop_requested()) {
+        if (last_file_pos > 0 && last_file_pos < pairs_file_size) {
+            std::ofstream pfile(progress_tmp, std::ios::trunc);
+            pfile << pairs_file_size << ' ' << ShaderWarm::WarmBuilderVersion << ' '
+                  << device.GetDriverVersion() << ' ' << device.GetDeviceID() << ' '
+                  << last_file_pos << ' ' << done.load(std::memory_order_relaxed) << ' '
+                  << total_built.load(std::memory_order_relaxed) << '\n';
+            pfile.flush();
+            const bool ok = pfile.good();
+            pfile.close();
+            if (ok) {
+                std::filesystem::rename(progress_tmp, progress_file, ec);
+            }
+        }
+    } else if (pairs_pending && !skipped && !stop_loading.stop_requested()) {
         std::error_code ignored_ec;
         std::filesystem::remove(progress_file, ignored_ec);
         std::filesystem::remove(progress_tmp, ignored_ec);
@@ -2621,7 +2660,10 @@ void PipelineCache::StreamWarmPairs(u64 title_id, std::stop_token stop_loading,
     LOG_INFO(Render_Vulkan,
              "{}: {}, {} built, {} failed, {:.1f} s",
              is_menu_background ? "Menu shader pre-warm" : "Shader pairs precache",
-             stop_loading.stop_requested() ? "stopped" : (skipped ? "skipped" : "finished"),
+             stop_loading.stop_requested() ? "stopped"
+             : paused_for_gameplay        ? "paused for gameplay (checkpoint saved; remaining shaders compile on-demand)"
+             : skipped                    ? "skipped"
+                                          : "finished",
              total_built.load(std::memory_order_relaxed),
              done.load(std::memory_order_relaxed) - total_built.load(std::memory_order_relaxed),
              seconds);
@@ -3212,6 +3254,12 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
             } else {
                 translated_again += evicted ? 1 : 0;
                 pipeline = CreateGraphicsPipeline(keep ? &*keep : nullptr, evicted);
+            }
+            if (menu_prewarm_active.load(std::memory_order_relaxed) &&
+                !menu_prewarm_pause_requested.load(std::memory_order_relaxed)) {
+                if (menu_prewarm_runtime_misses.fetch_add(1, std::memory_order_relaxed) + 1 >= 25) {
+                    menu_prewarm_pause_requested.store(true, std::memory_order_relaxed);
+                }
             }
         }
     } else if (StutterTrace::Enabled() && pipeline && !pipeline->WasUsed()) {
