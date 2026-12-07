@@ -3943,6 +3943,9 @@ void BufferCache<P>::ChangeRegister(BufferId buffer_id) {
     }
     const DAddr device_addr_begin = buffer.CpuAddr();
     const DAddr device_addr_end = device_addr_begin + size;
+    if constexpr (insert) {
+        page_filter.Mark(device_addr_begin, size);
+    }
     const u64 page_begin = device_addr_begin / CACHING_PAGESIZE;
     const u64 page_end = Common::DivCeil(device_addr_end, CACHING_PAGESIZE);
     for (u64 page = page_begin; page != page_end; ++page) {

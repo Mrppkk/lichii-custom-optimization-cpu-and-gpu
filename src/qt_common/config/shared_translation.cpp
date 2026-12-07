@@ -492,6 +492,17 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("The GPU render thread records Vulkan commands off the GPU back thread, so the two "
               "run side by side on Switch 2 games. Experimental and off by default.\nTakes effect "
               "after restarting the game."));
+    INSERT(Settings, nx2_buffer_write_prefilter, tr("NX2 Buffer Write Prefilter"),
+           tr("Skips acquiring the buffer cache lock on guest CPU writes to pages with no "
+              "registered buffers."));
+    INSERT(Settings, nx2_reduce_spin_contention, tr("NX2 Reduce Spin Mutex Contention"),
+           tr("Reduces SpinRecursiveMutex spin count and releases cache locks before dynamic state "
+              "updates and direct draw recording."));
+    INSERT(Settings, nx2_acquire_respect_valve, tr("NX2 Acquire Respect 1ms Valve"),
+           tr("Avoids draining the GPU back thread on unsettled equality/mask acquires when no "
+              "other writes are queued, letting the 1 ms valve handle polling."));
+    INSERT(Settings, nx2_list_flush_single_drain, tr("NX2 List Flush Single Drain"),
+           tr("Combines command list page flushing into a single GPU split drain."));
     INSERT(Settings, fix_bloom_effects, tr("Fix bloom effects"), tr("Removes bloom in Burnout."));
 
     // Renderer (Extensions)

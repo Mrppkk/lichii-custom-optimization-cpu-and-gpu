@@ -149,12 +149,18 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         VideoCommon::AcquireUnsettled why{};
         const auto settled =
             split.SettledWordAt(dma_pusher.memory_manager, acquire.address, *device, why);
-        if (settled && acquire.Matches(settled->value)) {
-            if (!settled->release) {
-                return AcquireCheck::Met;
+        if (settled) {
+            if (acquire.Matches(settled->value)) {
+                if (!settled->release) {
+                    return AcquireCheck::Met;
+                }
+                release = *settled->release;
+                return AcquireCheck::MetByQueued;
             }
-            release = *settled->release;
-            return AcquireCheck::MetByQueued;
+            if (Settings::values.nx2_acquire_respect_valve.GetValue() &&
+                !settled->has_other_queued_writes) {
+                return AcquireCheck::NotMet;
+            }
         }
         VideoCommon::Count(stats.drain_operation);
         if (!settled) {

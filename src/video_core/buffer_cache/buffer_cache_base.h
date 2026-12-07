@@ -38,6 +38,7 @@
 #include "shader_recompiler/shader_info.h"
 #include "video_core/buffer_cache/buffer_base.h"
 #include "video_core/buffer_cache/read_trap_tracker.h"
+#include "video_core/page_filter.h"
 #include "video_core/buffer_cache/virtual_range_cache.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
@@ -565,6 +566,11 @@ public:
 
     /// Return true when a region is registered on the cache
     [[nodiscard]] bool IsRegionRegistered(DAddr addr, size_t size);
+
+    /// Lock-free conservative pre-filter: false proves no buffer was ever registered on [addr, addr + size).
+    [[nodiscard]] bool HasRegisteredPages(DAddr addr, u64 size) const {
+        return page_filter.Any(addr, size);
+    }
 
     /// Return true when a CPU region is modified from the CPU
     [[nodiscard]] bool IsRegionCpuModified(DAddr addr, size_t size);
@@ -1351,6 +1357,7 @@ private:
     std::vector<std::pair<u64, Nx2Staging>> nx2_retired_list_copies;
     boost::container::small_vector<std::pair<BufferId, DAddr>, 8> nx2_list_copy_requests;
     bool nx2_collect_list_copies{};
+    VideoCommon::PageFilter page_filter;
 };
 
 } // namespace VideoCommon

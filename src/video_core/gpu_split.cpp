@@ -702,14 +702,14 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::Memory
             why = AcquireUnsettled::Fenced;
             return std::nullopt;
         }
-        return SettledWord{queued->payload, queued->position};
+        return SettledWord{queued->payload, queued->position, !Ran(others)};
     }
     const u32 guest = memory.Read<u32>(address);
     if (Tegra::Nx2ListIndirect::IsPlaceholder(guest)) {
         why = AcquireUnsettled::Writes;
         return std::nullopt;
     }
-    return SettledWord{shadow.Read(device_address, guest).value_or(guest), std::nullopt};
+    return SettledWord{shadow.Read(device_address, guest).value_or(guest), std::nullopt, false};
 }
 
 GpuSplit::FencedHold GpuSplit::TrackFencedWrite() {

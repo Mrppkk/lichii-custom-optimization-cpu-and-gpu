@@ -993,6 +993,7 @@ public:
     struct SettledWord {
         u32 value;
         std::optional<u64> release; ///< The position the back runs the noted release by
+        bool has_other_queued_writes{};
     };
     /// What an acquire of the word at `address` (`device_address`) finds once the back ran
     /// everything sent so far, where the front knows that exactly, as FrontQmdView::WordAt values

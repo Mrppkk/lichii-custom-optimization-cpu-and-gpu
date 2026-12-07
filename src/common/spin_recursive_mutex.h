@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <thread>
 
+#include "common/settings.h"
+
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
@@ -83,8 +85,11 @@ public:
 private:
     // About 10 microseconds of spinning before sleeping.
     static constexpr int SpinCount = 1024;
+    static constexpr int ReducedSpinCount = 256;
 
     static void Pause() {
+#include "common/settings.h"
+
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
         _mm_pause();
 #elif defined(__aarch64__)
@@ -113,7 +118,9 @@ private:
 
     /// Returns whether it slept.
     bool Acquire() {
-        for (int spin = 0; spin < SpinCount; ++spin) {
+        const int spin_limit =
+            Settings::values.nx2_reduce_spin_contention.GetValue() ? ReducedSpinCount : SpinCount;
+        for (int spin = 0; spin < spin_limit; ++spin) {
             Pause();
             if (state.load(std::memory_order_relaxed) == 0) {
                 std::uint32_t expected = 0;
