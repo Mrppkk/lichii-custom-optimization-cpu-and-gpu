@@ -779,6 +779,14 @@ struct Values {
     // overrides it either way.
     SwitchableSetting<bool> render_thread{linkage, false, "render_thread",
                                           Category::RendererAdvanced};
+    SwitchableSetting<bool> nx2_buffer_write_prefilter{linkage, false, "nx2_buffer_write_prefilter",
+                                                       Category::RendererAdvanced};
+    SwitchableSetting<bool> nx2_reduce_spin_contention{linkage, false, "nx2_reduce_spin_contention",
+                                                       Category::RendererAdvanced};
+    SwitchableSetting<bool> nx2_acquire_respect_valve{linkage, false, "nx2_acquire_respect_valve",
+                                                      Category::RendererAdvanced};
+    SwitchableSetting<bool> nx2_list_flush_single_drain{linkage, false, "nx2_list_flush_single_drain",
+                                                        Category::RendererAdvanced};
 
 #ifdef __ANDROID__
     SwitchableSetting<bool> use_optimized_vertex_buffers{linkage,

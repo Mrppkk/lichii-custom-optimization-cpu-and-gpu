@@ -1345,7 +1345,9 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         mesh_emulation_groups = groups;
         mesh_emulation_vertices_per_group = pipeline->MeshEmulationVerticesPerGroup();
     }
-    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
+    std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+    std::lock(buffer_lock, texture_lock);
     // What the next draw's TakeReusableDraw compares with, read once the caches are locked: a
     // break from here on, this draw's own resolve included, ends the delta chain.
     const u64 draw_serial = FastDraw::Serial();
@@ -1496,6 +1498,12 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         pending_render.emplace(
             RenderDraw{&scheduler, pipeline, std::move(*prepared), std::move(dynamic), params});
     } else {
+        if (!is_indirect && Settings::values.nx2_reduce_spin_contention.GetValue()) {
+            buffer_cache.NoteWorkRecorded(false);
+            NoteOcarinaDraw(*pipeline);
+            buffer_lock.unlock();
+            texture_lock.unlock();
+        }
         {
             Profile::Scope scope{Profile::Zone::DynamicState};
             UpdateOcarinaJitter();
@@ -1513,8 +1521,10 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         draw_func();
     }
     submitted = true;
-    buffer_cache.NoteWorkRecorded(false);
-    NoteOcarinaDraw(*pipeline);
+    if (buffer_lock.owns_lock()) {
+        buffer_cache.NoteWorkRecorded(false);
+        NoteOcarinaDraw(*pipeline);
+    }
     if (fast_draw_on) {
         NoteResolvedDraw(pipeline, is_indexed, is_indirect, draw_serial, draw_map_serial);
     }
@@ -4596,8 +4606,9 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
         static thread_local VideoCommon::DeferredPageCaching deferred;
         const bool defer = VideoCommon::t_deferred_page_caching == nullptr &&
                            !VideoCommon::GpuSplit::OwnsScheduler();
-        bool gpu_modified;
-        {
+        bool gpu_modified = false;
+        if (!Settings::values.nx2_buffer_write_prefilter.GetValue() ||
+            buffer_cache.HasRegisteredPages(addr, size)) {
             std::scoped_lock lock{buffer_cache.mutex};
             if (defer) {
                 VideoCommon::t_deferred_page_caching = &deferred;
@@ -4711,7 +4722,9 @@ bool RasterizerVulkan::TryCacheInvalidation(DAddr addr, u64 size) {
     RENDER_LEND_RESULT(TryCacheInvalidation(addr, size))
     if (addr == 0 || size == 0) return true;
     {
-        std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
+    std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+    std::lock(buffer_lock, texture_lock);
         // WriteMemory downloads GPU-written bytes elsewhere on the written pages, which only the
         // GPU thread may do: leave those pages to the fallback.
         const DAddr page_begin = Common::AlignDown(addr, Core::DEVICE_PAGESIZE);
@@ -6074,7 +6087,9 @@ bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
 
 bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) {
     RENDER_LEND_RESULT(BufferCopy(src_address, dest_address, amount))
-    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
+    std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+    std::lock(buffer_lock, texture_lock);
     buffer_cache.Nx2CollectListCopies(true);
     boost::container::small_vector<std::pair<DAddr, size_t>, 4> gpu_written;
     const bool copied = buffer_cache.DMACopy(src_address, dest_address, amount, &gpu_written);
@@ -6096,7 +6111,9 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                                        const Tegra::DMA::BufferOperand& buffer_operand,
                                        const Tegra::DMA::ImageOperand& image_operand) {
     RENDER_LEND_RESULT(DmaBufferImageCopy<IS_IMAGE_UPLOAD>(copy_info, buffer_operand, image_operand))
-    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
+    std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+    std::lock(buffer_lock, texture_lock);
     const auto image_id = texture_cache.DmaImageId(image_operand, IS_IMAGE_UPLOAD);
     if (image_id == VideoCommon::NULL_IMAGE_ID) {
         return false;
@@ -7127,7 +7144,9 @@ void RasterizerVulkan::InitializeChannel(Tegra::Control::ChannelState& channel) 
     RENDER_LEND(InitializeChannel(channel))
     CreateChannel(channel);
     {
-        std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
+    std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+    std::lock(buffer_lock, texture_lock);
         texture_cache.CreateChannel(channel);
         buffer_cache.CreateChannel(channel);
     }
@@ -7141,7 +7160,9 @@ void RasterizerVulkan::BindChannel(Tegra::Control::ChannelState& channel) {
     const s32 channel_id = channel.bind_id;
     BindToChannel(channel_id);
     {
-        std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
+    std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+    std::lock(buffer_lock, texture_lock);
         texture_cache.BindToChannel(channel_id);
         buffer_cache.BindToChannel(channel_id);
     }
@@ -7159,7 +7180,9 @@ void RasterizerVulkan::ReleaseChannel(s32 channel_id) {
     }
     EraseChannel(channel_id);
     {
-        std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
+    std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+    std::lock(buffer_lock, texture_lock);
         texture_cache.EraseChannel(channel_id);
         buffer_cache.EraseChannel(channel_id);
     }
